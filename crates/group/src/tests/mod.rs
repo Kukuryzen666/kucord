@@ -10,6 +10,7 @@ mod smart;
 mod smart_clock;
 mod smart_latency;
 mod smart_wire;
+mod stale_probe;
 mod views;
 
 use std::collections::HashMap;
@@ -225,6 +226,7 @@ type PublishHook = Box<dyn Fn(&CoreEvent) + Send>;
 pub struct Events {
     pub seen: Mutex<Vec<CoreEvent>>,
     on_publish: Mutex<Option<PublishHook>>,
+    on_enqueue: Mutex<Option<PublishHook>>,
 }
 
 impl EventSink for Events {
@@ -238,9 +240,20 @@ impl EventSink for Events {
         }
         lock(&self.seen).push(event);
     }
+
+    fn enqueue<'a>(&'a self, event: CoreEvent) -> Box<dyn FnOnce() + Send + 'a> {
+        if let Some(hook) = lock(&self.on_enqueue).as_ref() {
+            hook(&event);
+        }
+        Box::new(move || self.publish(event))
+    }
 }
 
 impl Events {
+    pub fn on_enqueue(&self, hook: impl Fn(&CoreEvent) + Send + 'static) {
+        *lock(&self.on_enqueue) = Some(Box::new(hook));
+    }
+
     pub fn on_publish(&self, hook: impl Fn(&CoreEvent) + Send + 'static) {
         *lock(&self.on_publish) = Some(Box::new(hook));
     }
@@ -293,14 +306,31 @@ impl Moves {
     }
 }
 
+type TimeoutHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 pub struct Defaults {
     pub unified: AtomicBool,
+    on_delay_timeout: Mutex<Option<TimeoutHook>>,
+}
+
+impl Defaults {
+    pub fn once_on_delay_timeout(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.on_delay_timeout) = Some(Box::new(hook));
+    }
 }
 
 impl TestDefaults for Defaults {
     fn unified_delay(&self) -> bool {
         self.unified.load(Ordering::SeqCst)
+    }
+
+    fn delay_timeout(&self) -> Option<Duration> {
+        let hook = lock(&self.on_delay_timeout).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        None
     }
 }
 

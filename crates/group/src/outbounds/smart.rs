@@ -141,26 +141,12 @@ impl Outbounds {
         (!taps.is_empty()).then(|| SmartFlow::new(taps))
     }
 
-    /// Which network each smart group was on, in `self.groups` order, for `feed_smart` to pass back.
-    pub(crate) fn smart_epochs(&self) -> Vec<Option<u64>> {
-        self.groups
-            .iter()
-            .map(|group| group.smart().map(|owner| owner.state().epoch()))
-            .collect()
-    }
-
     /// A round of tests that reached `url` hands each smart group on that URL the results for its own members.
-    /// `epochs` is `smart_epochs` from before the round; a group whose network changed since drops them.
-    pub(crate) fn feed_smart(
-        &self,
-        url: &crate::TestUrl,
-        results: &[(&Node, bool)],
-        epochs: &[Option<u64>],
-    ) {
+    /// `epoch` is the network the round began on; nothing is handed over once it changed.
+    pub(crate) fn feed_smart(&self, url: &crate::TestUrl, results: &[(&Node, bool)], epoch: u64) {
         let now = Stamp::now();
-        for (group, epoch) in self.groups.iter().zip(epochs) {
-            let (Some(owner), Some(epoch)) = (group.smart().filter(|_| group.url() == url), epoch)
-            else {
+        for group in &self.groups {
+            let Some(owner) = group.smart().filter(|_| group.url() == url) else {
                 continue;
             };
             let members = group.members();
@@ -174,17 +160,27 @@ impl Outbounds {
                 .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
-                run(group, owner.state().probed(*epoch, now, &own));
+                let probed = self
+                    .shared
+                    .network
+                    .publish_on(epoch, || owner.state().probe_round(now, &own));
+                if let Some(actions) = probed {
+                    run(group, actions);
+                }
             }
         }
     }
 
     pub fn network_changed(&self) {
         let now = Stamp::now();
-        for group in &self.groups {
-            if let Some(owner) = group.smart() {
-                run(group, owner.state().reset_network(now));
-            }
+        let resets: Vec<_> = self.shared.network.advance(|| {
+            self.groups
+                .iter()
+                .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
+                .collect()
+        });
+        for (group, actions) in resets {
+            run(group, actions);
         }
     }
 

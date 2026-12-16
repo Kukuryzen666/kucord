@@ -16,6 +16,34 @@ use crate::selection::SelectionStore;
 
 const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Which network the outbounds are on, so a test started on an earlier one can be told apart.
+#[derive(Default)]
+pub(crate) struct NetworkEpoch(Mutex<u64>);
+
+impl NetworkEpoch {
+    pub fn current(&self) -> u64 {
+        *lock(&self.0)
+    }
+
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.0.try_lock().is_err()
+    }
+
+    /// `reset` runs before anything can publish on the new epoch.
+    pub fn advance<T>(&self, reset: impl FnOnce() -> T) -> T {
+        let mut epoch = lock(&self.0);
+        *epoch += 1;
+        reset()
+    }
+
+    /// Runs `publish` while the network is still `epoch`, which cannot move until it returns.
+    pub fn publish_on<T>(&self, epoch: u64, publish: impl FnOnce() -> T) -> Option<T> {
+        let current = lock(&self.0);
+        (*current == epoch).then(publish)
+    }
+}
+
 pub(crate) struct Shared {
     pub events: Arc<dyn EventSink>,
     pub route: Arc<dyn RouteMoved>,
@@ -29,6 +57,7 @@ pub(crate) struct Shared {
     pub tasks: concord_common::Tasks,
     pub platform: concord_config::Platform,
     pub refresh: Notify,
+    pub network: NetworkEpoch,
     loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
     pub missing_reported: AtomicBool,
 }
@@ -48,6 +77,7 @@ impl Shared {
             tasks: deps.tasks.clone(),
             platform,
             refresh: Notify::new(),
+            network: NetworkEpoch::default(),
             loop_reports: Mutex::new(HashMap::new()),
             missing_reported: AtomicBool::new(false),
         })
@@ -83,5 +113,19 @@ impl Shared {
 
     pub fn request_refresh(&self) {
         self.refresh.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NetworkEpoch;
+
+    #[test]
+    fn the_epoch_cannot_move_during_a_publication_or_be_read_during_a_reset() {
+        let network = NetworkEpoch::default();
+        let held = |network: &NetworkEpoch| network.0.try_lock().is_err();
+        assert_eq!(network.publish_on(0, || held(&network)), Some(true));
+        assert!(network.advance(|| held(&network)));
+        assert_eq!(network.publish_on(0, || ()), None);
     }
 }

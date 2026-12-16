@@ -307,23 +307,8 @@ impl SmartState {
         lock(&self.book).dial_succeeded(now, node, site, elapsed, &self.settings)
     }
 
-    #[cfg(test)]
     pub fn probe_round(&self, now: Stamp, results: &[(Arc<str>, bool)]) -> Actions {
         let mut book = lock(&self.book);
-        self.probe_round_in(&mut book, now, results)
-    }
-
-    /// Which network the state is on: `reset_network` moves it, so a test started before it can be told apart.
-    pub fn epoch(&self) -> u64 {
-        lock(&self.book).epoch
-    }
-
-    /// The results of tests started on `epoch`; they are dropped once the network changed.
-    pub fn probed(&self, epoch: u64, now: Stamp, results: &[(Arc<str>, bool)]) -> Actions {
-        let mut book = lock(&self.book);
-        if book.epoch != epoch {
-            return book.finish(Actions::default());
-        }
         self.probe_round_in(&mut book, now, results)
     }
 

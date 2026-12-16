@@ -259,6 +259,14 @@ pub trait EventSink: Send + Sync {
     fn enabled(&self) -> bool;
     fn publish(&self, event: CoreEvent);
 
+    /// The first half of [`publish`](Self::publish), for a caller that fixes the event's place
+    /// under a lock: queues it without waking or calling a receiver, and returns the rest,
+    /// which the caller runs once the lock is released. A sink with no queue of its own
+    /// delivers from the returned call.
+    fn enqueue<'a>(&'a self, event: CoreEvent) -> Box<dyn FnOnce() + Send + 'a> {
+        Box::new(move || self.publish(event))
+    }
+
     /// Whether any subscriber wants periodic per-connection traffic counters.
     /// Sinks that do not separate topics inherit [`enabled`](Self::enabled).
     fn wants_connection_counters(&self) -> bool {

@@ -271,7 +271,8 @@ pub(crate) fn answered(node: &Node, url: &crate::TestUrl, outcome: Outcome) -> b
     matches!(outcome, Outcome::Millis(_)) && node.health().alive_for(url)
 }
 
-async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> bool {
+/// `None` when the network changed under the test.
+async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> Option<bool> {
     let outcome = outbounds
         .url_test_node(
             node,
@@ -280,8 +281,8 @@ async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> bool {
             group.test_timeout(),
             History::Configured,
         )
-        .await;
-    answered(node, group.url(), outcome)
+        .await?;
+    Some(answered(node, group.url(), outcome))
 }
 
 /// Carries out what the state asked for. A group whose `Outbounds` is gone does nothing.
@@ -326,16 +327,20 @@ async fn probe_nodes(group: &Arc<Group>, outbounds: &Outbounds, names: &[Arc<str
     let (Some(owner), members) = (group.smart(), group.members()) else {
         return;
     };
-    let epoch = owner.state.epoch();
+    let network = &group.shared().network;
+    let epoch = network.current();
     let nodes: Vec<&Node> = names.iter().filter_map(|name| members.find(name)).collect();
     let answers = join_all(nodes.iter().map(|node| probe(group, outbounds, node))).await;
     let results: Vec<(Arc<str>, bool)> = nodes
         .iter()
         .zip(answers)
-        .map(|(node, ok)| (node.name().clone(), ok))
+        .filter_map(|(node, ok)| Some((node.name().clone(), ok?)))
         .collect();
     group.shared().request_refresh();
-    run(group, owner.state.probed(epoch, Stamp::now(), &results));
+    let probed = network.publish_on(epoch, || owner.state.probe_round(Stamp::now(), &results));
+    if let Some(actions) = probed {
+        run(group, actions);
+    }
 }
 
 async fn arbitrate(group: &Arc<Group>, outbounds: &Outbounds, arbitration: Arbitrate) {
@@ -346,7 +351,7 @@ async fn arbitrate(group: &Arc<Group>, outbounds: &Outbounds, arbitration: Arbit
         let node = members.find(name);
         async move {
             match node {
-                Some(node) => probe(group, outbounds, node).await,
+                Some(node) => probe(group, outbounds, node).await.unwrap_or(false),
                 None => false,
             }
         }

@@ -79,10 +79,13 @@ impl<S> Topic<S> {
     }
 
     fn each(&self, mut visit: impl FnMut(&S)) {
-        let live: Vec<Arc<S>> = lock(&self.subs).iter().filter_map(Weak::upgrade).collect();
-        for sub in &live {
+        for sub in &self.live() {
             visit(sub);
         }
+    }
+
+    fn live(&self) -> Vec<Arc<S>> {
+        lock(&self.subs).iter().filter_map(Weak::upgrade).collect()
     }
 }
 
@@ -110,6 +113,11 @@ impl<T> QueueSub<T> {
         if self.accept.as_ref().is_none_or(|accept| accept(&item)) {
             self.queue.push(item);
         }
+    }
+
+    fn push_unwoken(&self, item: T) -> Option<Waker> {
+        let accepted = self.accept.as_ref().is_none_or(|accept| accept(&item));
+        accepted.then(|| self.queue.push_unwoken(item)).flatten()
     }
 }
 
@@ -507,11 +515,7 @@ impl EventSink for EventBus {
                     self.route.each(|sub| sub.push(stamp.clone()));
                 }
             }
-            EngineEvent::Delay(result) => self.publish_event(CoreEvent::Delay {
-                name: result.name,
-                url: result.url,
-                value: result.value,
-            }),
+            EngineEvent::Delay(result) => self.publish_event(delay_event(result)),
             EngineEvent::Resource(update) => {
                 self.publish_event(convert::resource_event(update));
             }
@@ -534,6 +538,30 @@ impl EventSink for EventBus {
         }
     }
 
+    fn enqueue<'a>(&'a self, event: EngineEvent) -> Box<dyn FnOnce() + Send + 'a> {
+        let EngineEvent::Delay(result) = event else {
+            return Box::new(move || self.publish(event));
+        };
+        // A subscriber may leave meanwhile, so this can hold the last reference to its queue and
+        // the waker in it: it is released with the notice, outside the caller's lock.
+        let subs = if self.events.active() {
+            self.events.live()
+        } else {
+            Vec::new()
+        };
+        let mut wakers = Vec::new();
+        if !subs.is_empty() {
+            let event = delay_event(result);
+            for sub in &subs {
+                wakers.extend(sub.push_unwoken(event.clone()));
+            }
+        }
+        Box::new(move || {
+            wakers.into_iter().for_each(Waker::wake);
+            drop(subs);
+        })
+    }
+
     fn closed(&self, record: &ConnRecord) {
         self.settled(record, |sub, totals, end| {
             sub.closed(record.seq, totals, end)
@@ -544,6 +572,14 @@ impl EventSink for EventBus {
         self.settled(&record, |sub, totals, end| {
             sub.failed(record.clone(), totals, end);
         });
+    }
+}
+
+fn delay_event(result: concord_common::DelayResult) -> CoreEvent {
+    CoreEvent::Delay {
+        name: result.name,
+        url: result.url,
+        value: result.value,
     }
 }
 
@@ -619,6 +655,143 @@ mod tests {
 
     fn pull(stream: &mut ConnStream) -> Option<Delivery<ConnectionDelta>> {
         stream.next().now_or_never().flatten()
+    }
+
+    #[test]
+    fn an_enqueued_delay_is_in_the_queue_before_its_subscriber_is_woken() {
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let bus = EventBus::new();
+        let mut stream = bus.watch_events(true, false);
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+
+        let notify = bus.enqueue(EngineEvent::Delay(concord_common::DelayResult {
+            url: "http://probe.test/".into(),
+            name: "a".into(),
+            value: 20,
+        }));
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            stream
+                .next()
+                .now_or_never()
+                .flatten()
+                .map(|delivery| matches!(
+                    delivery,
+                    Delivery::Event {
+                        data: CoreEvent::Delay { value: 20, .. },
+                        ..
+                    }
+                )),
+            Some(true)
+        );
+
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        let notify_second = bus.enqueue(EngineEvent::Delay(concord_common::DelayResult {
+            url: "http://probe.test/".into(),
+            name: "a".into(),
+            value: 30,
+        }));
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        notify_second();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        notify();
+    }
+
+    fn twenty() -> EngineEvent {
+        EngineEvent::Delay(concord_common::DelayResult {
+            url: "http://probe.test/".into(),
+            name: "a".into(),
+            value: 20,
+        })
+    }
+
+    struct OnDrop(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "a no-op waker has no destructor to observe"
+    )]
+    impl std::task::Wake for OnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(run) = lock(&self.0).take() {
+                run();
+            }
+        }
+    }
+
+    fn poll_with<S: Stream + Unpin>(stream: &mut S, waker: &Waker) -> bool {
+        Pin::new(stream)
+            .poll_next(&mut Context::from_waker(waker))
+            .is_pending()
+    }
+
+    #[test]
+    fn a_replaced_waker_is_dropped_outside_the_queue_lock() {
+        use std::sync::mpsc::channel;
+        let limit = std::time::Duration::from_secs(20);
+        let bus = EventBus::new();
+        let mut stream = bus.watch_events(true, false);
+        // Stands for the network epoch: held while a delay is enqueued, taken by a network change.
+        let epoch = Arc::new(Mutex::new(()));
+        let (dropping, on_dropping) = channel();
+        let (held, on_held) = channel();
+        let (done, finished) = channel();
+        let (in_drop, polled) = (epoch.clone(), done.clone());
+        let waker = Waker::from(Arc::new(OnDrop(Mutex::new(Some(Box::new(move || {
+            dropping.send(()).unwrap();
+            on_held.recv().unwrap();
+            drop(lock(&in_drop));
+        }))))));
+        assert!(poll_with(&mut stream, &waker));
+        drop(waker);
+        std::thread::spawn(move || {
+            assert!(poll_with(&mut stream, Waker::noop()));
+            polled.send(()).unwrap();
+        });
+        std::thread::spawn(move || {
+            on_dropping.recv().unwrap();
+            let guard = lock(&epoch);
+            held.send(()).unwrap();
+            let notify = bus.enqueue(twenty());
+            drop(guard);
+            notify();
+            done.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            finished
+                .recv_timeout(limit)
+                .expect("the old waker was dropped under the queue lock");
+        }
+    }
+
+    #[test]
+    fn a_subscriber_leaving_before_the_notice_is_released_with_it() {
+        let bus = EventBus::new();
+        let mut stream = bus.watch_events(false, false);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = dropped.clone();
+        let waker = Waker::from(Arc::new(OnDrop(Mutex::new(Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }))))));
+        assert!(poll_with(&mut stream, &waker));
+        drop(waker);
+        let notify = bus.enqueue(twenty());
+        drop(stream);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        notify();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
     #[test]

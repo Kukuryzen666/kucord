@@ -957,14 +957,8 @@ fn book_alignment_and_streaming_selection_match_reference_across_edge_cases() {
         );
     }
 
-    let old_epoch = s4_live.epoch();
     assert!(s4_live.reset_network(at(t1, 50)).probe_all);
     s4_ref.book.reset();
-    let probe_res = [(list[0].clone(), false), (list[1].clone(), true)];
-    assert_eq!(
-        s4_live.probed(old_epoch, at(t1, 51), &probe_res),
-        Actions::default()
-    );
     assert_eq!(
         s4_live.pick(at(t1, 52), Some("fresh.org"), &c3_prod.view(), None, true),
         s4_ref.pick(at(t1, 52), Some("fresh.org"), &c3, None, true)

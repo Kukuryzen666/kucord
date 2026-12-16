@@ -56,7 +56,6 @@ pub(super) struct Book {
     tokens: u64,
     /// Witnesses that failed alongside their suspect, passed over until a test of theirs passes.
     failed_witnesses: Vec<Arc<str>>,
-    pub epoch: u64,
     outbox: Actions,
 }
 
@@ -178,7 +177,6 @@ impl Book {
         self.pending.clear();
         self.running = None;
         self.failed_witnesses.clear();
-        self.epoch += 1;
         self.outbox = Actions::default();
     }
 

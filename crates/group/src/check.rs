@@ -68,6 +68,7 @@ impl Source {
 #[derive(Default)]
 struct Memo {
     version: u32,
+    network: u64,
     at: Option<Instant>,
 }
 
@@ -283,12 +284,13 @@ impl Check {
             {
                 let mut memo = self.round.lock().await;
                 let current = self.version();
-                let fresh = memo
-                    .at
-                    .is_some_and(|at| at.elapsed() < SHARE_ROUND && memo.version == current);
+                let network = owner.shared.network.current();
+                let fresh = memo.at.is_some_and(|at| {
+                    at.elapsed() < SHARE_ROUND && memo.version == current && memo.network == network
+                });
                 if !fresh {
                     let (version, nodes) = self.nodes();
-                    owner.run_round(self, version, nodes).await;
+                    memo.network = owner.run_round(self, version, nodes).await;
                     memo.version = version;
                     memo.at = Some(Instant::now());
                 }

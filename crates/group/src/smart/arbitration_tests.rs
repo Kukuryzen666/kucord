@@ -96,20 +96,6 @@ fn an_arbitration_from_before_a_network_change_settles_nothing() {
 }
 
 #[test]
-fn a_test_started_before_a_network_change_settles_nothing() {
-    let state = state();
-    let t0 = base();
-    let names = names(&["a", "b"]);
-    let epoch = state.epoch();
-    state.reset_network(t0);
-    let results = [(names[A].clone(), false), (names[B].clone(), true)];
-    assert_eq!(state.probed(epoch, t0, &results), Actions::default());
-    assert_eq!(penalty(&state, "a", t0), 0.0);
-    state.probed(state.epoch(), t0, &results);
-    assert!(penalty(&state, "a", t0) > 0.0);
-}
-
-#[test]
 fn held_failures_are_bounded_in_number_and_count() {
     let state = state();
     let t0 = base();

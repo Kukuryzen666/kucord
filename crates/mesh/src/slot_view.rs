@@ -196,6 +196,7 @@ impl SlotPhase {
         matches!(self, Self::Active { .. })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_closing(&self) -> bool {
         matches!(self, Self::Closing { .. })
     }

@@ -421,16 +421,16 @@ async fn a_test_round_begun_before_a_network_change_books_nothing() {
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     let [a, b, c] = ["a", "b", "c"].map(|name| rig.out.node(name).unwrap());
     let results = [(&a, false), (&b, true), (&c, true)];
-    let before = rig.out.smart_epochs();
+    let before = rig.out.shared.network.current();
     rig.out.network_changed();
     tokio::time::sleep(Duration::from_secs(1)).await;
     for _ in 0..5 {
-        rig.out.feed_smart(&key(TEST_URL), &results, &before);
+        rig.out.feed_smart(&key(TEST_URL), &results, before);
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
-    let now = rig.out.smart_epochs();
+    let now = rig.out.shared.network.current();
     for _ in 0..5 {
-        rig.out.feed_smart(&key(TEST_URL), &results, &now);
+        rig.out.feed_smart(&key(TEST_URL), &results, now);
     }
     assert_ne!(rig.leaf_at("s", "three.org"), "a");
 }
