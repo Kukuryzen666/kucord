@@ -1633,7 +1633,27 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let dir = TempDir(std::env::temp_dir().join(unique));
+        let cwd = std::env::current_dir().unwrap();
+        // A relative path can only name a directory on the working directory's drive, and a
+        // Windows runner may keep its temporary directory on another drive than the checkout.
+        let volume = |path: &Path| match path.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => {
+                Some(prefix.as_os_str().to_ascii_uppercase())
+            }
+            _ => None,
+        };
+        let base = [
+            std::env::temp_dir(),
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+        ]
+        .into_iter()
+        .find(|base| volume(base) == volume(&cwd))
+        .expect("neither the temporary directory nor the test binary is on the cwd's drive");
+        let dir = TempDir(base.join(unique));
         let real_home = dir.0.join("real-home");
         std::fs::create_dir_all(&real_home).unwrap();
         #[cfg(unix)]
@@ -1647,7 +1667,6 @@ mod tests {
 
         let alias_state = alias_home.join("ts-state");
         let canon_state = std::fs::canonicalize(&real_home).unwrap().join("ts-state");
-        let cwd = std::env::current_dir().unwrap();
         let rel_state = {
             let mut rel = PathBuf::new();
             for _ in cwd.components().filter(|c| {

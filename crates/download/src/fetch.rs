@@ -166,10 +166,19 @@ pub async fn download_spilled(
         budget: ByteBudget::new(limit),
         sha256: Sha256::new(),
     };
-    let head = fetcher.get_into(request, &mut sink).await?;
-    sink.flush().await.map_err(FetchError::from_io)?;
-    let len = sink.budget.used();
+    let written = match fetcher.get_into(request, &mut sink).await {
+        Ok(head) => sink
+            .flush()
+            .await
+            .map(|()| head)
+            .map_err(FetchError::from_io),
+        Err(err) => Err(err),
+    };
+    // Taking the file back waits for a write still running with its handle: Windows removes the
+    // delete-on-close entry of a failed download only once that handle is closed.
     let mut file = sink.file.into_std().await;
+    let head = written?;
+    let len = sink.budget.used();
     file.rewind().map_err(FetchError::from_io)?;
     Ok((
         head,
@@ -251,6 +260,65 @@ mod tests {
             .and_then(|src| src.downcast_ref::<BudgetExceeded>())
             .expect("BudgetExceeded source");
         assert_eq!(exceeded.limit, 10);
+    }
+
+    #[test]
+    fn a_failed_download_closes_its_spill_before_returning() {
+        struct Overrun;
+
+        #[async_trait]
+        impl Fetcher for Overrun {
+            async fn get_into(
+                &self,
+                _: FetchRequest,
+                sink: &mut (dyn AsyncWrite + Send + Unpin),
+            ) -> Result<FetchHead, FetchError> {
+                sink.write_all(b"abcd").await.map_err(FetchError::from_io)?;
+                sink.write_all(b"efgh").await.map_err(FetchError::from_io)?;
+                Ok(FetchHead {
+                    status: 200,
+                    headers: Vec::new(),
+                })
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let home = HomeDir::new(dir.path());
+            let path = dir.path().to_path_buf();
+            // Holding the only blocking thread keeps the spill's first write queued with its file.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let download = tokio::spawn(async move {
+                let request = FetchRequest {
+                    url: "https://example.test/".into(),
+                    headers: Vec::new(),
+                    via_proxy: None,
+                    limit: 4,
+                    timeout: Duration::from_secs(5),
+                };
+                let refused = download_spilled(&Overrun, request, &home, home.root())
+                    .await
+                    .err()
+                    .and_then(|err| {
+                        std::error::Error::source(&err)
+                            .and_then(|src| src.downcast_ref::<BudgetExceeded>())
+                            .map(|exceeded| exceeded.limit)
+                    });
+                (refused, path.read_dir().unwrap().count())
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            release.send(()).unwrap();
+            let (refused, left) = download.await.unwrap();
+            blocker.await.unwrap().unwrap();
+            assert_eq!(refused, Some(4), "the second write must be the one refused");
+            assert_eq!(left, 0, "the spill outlived its failed download");
+        });
     }
 
     #[tokio::test]
