@@ -18,11 +18,16 @@ use tokio_util::sync::CancellationToken;
 const TCP_BATCH_BUFFERS: usize = 8;
 const ATTACHED_REPORT: Duration = Duration::from_secs(1);
 
-/// Receives every chunk as it is written; the caller adds it to an atomic counter.
+/// Receives bytes as they are written or when an attached stack reports its totals.
 /// Upload is the first stream's bytes going to the second.
 pub trait Meter: Send + Sync {
     fn on_upload(&self, bytes: u64);
     fn on_download(&self, bytes: u64);
+
+    /// The increase in the stack's download total. The time of the first byte is unknown.
+    fn on_reported_download(&self, bytes: u64) {
+        self.on_download(bytes);
+    }
 }
 
 #[derive(Debug)]
@@ -643,7 +648,7 @@ fn report(handover: &Handover, up: &mut Half, down: &mut Half, meter: &dyn Meter
         meter.on_upload(new_up);
     }
     if new_down > 0 {
-        meter.on_download(new_down);
+        meter.on_reported_download(new_down);
     }
     up.total = upload;
     down.total = download;

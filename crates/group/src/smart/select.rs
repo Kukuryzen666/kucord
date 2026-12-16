@@ -4,11 +4,17 @@ use std::time::Duration;
 
 use super::node::NodeState;
 use super::site::Site;
-use super::{CandidateView, Stamp};
+use super::{CandidateView, Settings, Stamp};
 
 #[cfg(test)]
 std::thread_local! {
     static ROW_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_summaries() -> usize {
+    SUMMARIES.with(|count| count.replace(0))
 }
 
 #[cfg(test)]
@@ -24,9 +30,45 @@ pub(super) struct Row<'a> {
     pub left: Duration,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Summary {
     pub global: usize,
     pub runner_up: Option<usize>,
+    pub stable: bool,
+}
+
+fn base_score(
+    candidates: &CandidateView<'_>,
+    index: usize,
+    state: Option<&NodeState>,
+    now: Stamp,
+    interval: Duration,
+) -> Option<(f64, Option<Duration>)> {
+    let base = candidates.base_score(index)?;
+    let floor = state
+        .and_then(|s| s.slow_dials.as_deref())
+        .and_then(|s| s.floor(candidates.learning_id(index), now, interval));
+    if let Some((ms, left)) = floor {
+        let adjusted = ms / candidates.factor(index);
+        if adjusted > base {
+            return Some((adjusted, Some(left)));
+        }
+    }
+    Some((base, None))
+}
+
+fn score(
+    candidates: &CandidateView<'_>,
+    index: usize,
+    state: Option<&NodeState>,
+    now: Stamp,
+    half_life: Duration,
+) -> (Option<f64>, bool) {
+    let Some((base, expires)) = base_score(candidates, index, state, now, half_life) else {
+        return (None, true);
+    };
+    let penalty = state.map_or(0.0, |s| s.penalty_ms(now, half_life));
+    (Some(base + penalty), expires.is_none() && penalty == 0.0)
 }
 
 /// The state of the member at `index`, read by position while the table is in member order, and whether it was.
@@ -82,28 +124,32 @@ pub(super) fn summarize(
     tolerance: f64,
     need_runner_up: bool,
 ) -> Summary {
+    #[cfg(test)]
+    SUMMARIES.with(|count| count.set(count.get() + 1));
     let mut first_live: Option<usize> = None;
     let mut best_scored: Option<(usize, f64)> = None;
     let mut prev_default: Option<(usize, Option<f64>)> = None;
     let mut soonest: Option<(usize, Duration)> = None;
     let mut top1: Option<(usize, f64)> = None;
     let mut top2: Option<(usize, f64)> = None;
+    let mut stable = true;
 
     for index in 0..candidates.len() {
-        let Some((name, base_score)) = candidates.get(index) else {
+        let Some(name) = candidates.name(index) else {
             continue;
         };
         let state = state_at(nodes, aligned, index, name);
         let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(now));
         if ejected {
+            stable = false;
             if soonest.is_none_or(|(_, least)| left < least) {
                 soonest = Some((index, left));
             }
             continue;
         }
         first_live.get_or_insert(index);
-        let score =
-            base_score.map(|base| base + state.map_or(0.0, |s| s.penalty_ms(now, half_life)));
+        let (score, fixed) = score(candidates, index, state, now, half_life);
+        stable &= fixed;
         if let Some(score) = score
             && best_scored.is_none_or(|(_, least)| score < least)
         {
@@ -145,7 +191,43 @@ pub(super) fn summarize(
     } else {
         None
     };
-    Summary { global, runner_up }
+    Summary {
+        global,
+        runner_up,
+        stable,
+    }
+}
+
+impl Summary {
+    pub fn faster(
+        self,
+        nodes: &IndexMap<Arc<str>, NodeState>,
+        candidates: &CandidateView<'_>,
+        entry: &Site,
+        now: Stamp,
+        current_ms: f64,
+        settings: &Settings,
+    ) -> Option<usize> {
+        [Some(self.global), self.runner_up]
+            .into_iter()
+            .flatten()
+            .find(|&index| {
+                let Some(name) = candidates.name(index) else {
+                    return false;
+                };
+                if name == &entry.node
+                    || entry.is_demoted(name)
+                    || candidates.learning_id(index).is_none()
+                {
+                    return false;
+                }
+                let state = state_of(nodes, index, name).0;
+                !state.is_some_and(|s| s.ejected(now))
+                    && score(candidates, index, state, now, settings.half_life)
+                        .0
+                        .is_some_and(|ms| ms + f64::from(settings.tolerance_ms) < current_ms)
+            })
+    }
 }
 
 pub(super) fn rows<'a>(
@@ -158,13 +240,12 @@ pub(super) fn rows<'a>(
     ROW_ALLOCS.with(|allocs| allocs.set(allocs.get() + 1));
     (0..candidates.len())
         .filter_map(|index| {
-            let (name, base_score) = candidates.get(index)?;
+            let name = candidates.name(index)?;
             let (state, _) = state_of(nodes, index, name);
             let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(now));
             let score = (!ejected)
-                .then_some(base_score)
-                .flatten()
-                .map(|base| base + state.map_or(0.0, |s| s.penalty_ms(now, half_life)));
+                .then(|| score(candidates, index, state, now, half_life).0)
+                .flatten();
             Some(Row {
                 name,
                 score,
@@ -351,7 +432,7 @@ pub(super) fn next_change(
     let mut kept = None;
     let mut previous_seen = false;
     for index in 0..candidates.len() {
-        let Some((name, base)) = candidates.get(index) else {
+        let Some(name) = candidates.name(index) else {
             continue;
         };
         let state = state_of(nodes, index, name).0;
@@ -365,9 +446,12 @@ pub(super) fn next_change(
         }
         let first_previous = !previous_seen && previous == Some(&**name);
         previous_seen |= first_previous;
-        let Some(base) = base else {
+        let Some((base, expires)) = base_score(candidates, index, state, now, half_life) else {
             continue;
         };
+        if let Some(left) = expires {
+            soonest = Some(soonest.map_or(left, |least| least.min(left)));
+        }
         let (a, b) = state.map_or((0.0, 0.0), |s| s.curve(now, half_life));
         let curve = Curve { index, base, a, b };
         if first_previous {

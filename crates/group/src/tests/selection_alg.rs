@@ -226,7 +226,7 @@ proxy-groups:
     let rig = Rig::new(&yaml);
     let chain_p0: Vec<Arc<str>> = vec![Arc::from("p0"), Arc::from("s"), Arc::from("o")];
     rig.out
-        .smart_dial_succeeded(&chain_p0, Duration::from_millis(200));
+        .smart_dial_succeeded(&chain_p0, None, Duration::from_millis(200));
 
     rig.out.group("s").unwrap().health_watch().notify();
     let _ = take_table_builds();

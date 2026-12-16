@@ -16,6 +16,7 @@ use crate::outbounds::Outbounds;
 #[cfg(test)]
 std::thread_local! {
     static TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SITE_NAME_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATES_MID_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -23,6 +24,11 @@ std::thread_local! {
 #[cfg(test)]
 pub(crate) fn take_table_builds() -> usize {
     TABLE_BUILDS.with(|builds| builds.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_site_name_lookups() -> usize {
+    SITE_NAME_LOOKUPS.with(|lookups| lookups.replace(0))
 }
 
 #[cfg(test)]
@@ -38,24 +44,46 @@ fn fire_candidates_mid_scan() {
     }
 }
 
-fn divide_delay(delay: Option<u16>, factor: f64) -> Option<f64> {
-    delay.map(|delay| f64::from(delay) / factor)
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    ms: Option<u16>,
+    base: f64,
+    ambiguous: bool,
+}
+
+fn scores(members: &Members, delay: impl Fn(usize, &Node) -> Option<u16>) -> Arc<[Probe]> {
+    let unique = members.has_unique_names();
+    let mut probes: Vec<Probe> = Vec::with_capacity(members.nodes().len());
+    for (index, node) in members.nodes().iter().enumerate() {
+        let ms = delay(index, node);
+        let mut probe = Probe {
+            ms,
+            base: ms.map_or(0.0, |delay| f64::from(delay) / members.factor(index)),
+            ambiguous: false,
+        };
+        if !unique
+            && let Some(first) = members
+                .index_of(node.name())
+                .and_then(|i| probes.get_mut(i))
+        {
+            first.ambiguous = true;
+            probe.ambiguous = true;
+        }
+        probes.push(probe);
+    }
+    probes.into()
 }
 
 /// Immutable, version-paired view of a smart group's members and pre-divided base scores.
 pub(crate) struct CandidateView<'a> {
     members: &'a Members,
-    base_scores: Arc<[Option<f64>]>,
+    pub(super) base_scores: Arc<[Probe]>,
 }
 
 impl<'a> CandidateView<'a> {
     #[cfg(test)]
     pub(crate) fn from_delays(members: &'a Members, delays: &[Option<u16>]) -> CandidateView<'a> {
-        let base_scores: Arc<[Option<f64>]> = delays
-            .iter()
-            .enumerate()
-            .map(|(index, &delay)| divide_delay(delay, members.factor(index)))
-            .collect();
+        let base_scores = scores(members, |i, _| delays.get(i).copied().flatten());
         CandidateView {
             members,
             base_scores,
@@ -71,19 +99,41 @@ impl<'a> CandidateView<'a> {
     }
 
     pub fn base_score(&self, index: usize) -> Option<f64> {
-        self.base_scores.get(index).copied().flatten()
+        let probe = self.base_scores.get(index)?;
+        probe.ms.map(|_| probe.base)
     }
 
-    pub fn get(&self, index: usize) -> Option<(&'a Arc<str>, Option<f64>)> {
-        self.name(index).map(|name| (name, self.base_score(index)))
+    pub(super) fn probe_ms(&self, index: usize) -> Option<u16> {
+        self.base_scores.get(index)?.ms
     }
 
-    pub fn synced_id(&self) -> Option<u64> {
-        self.members.has_unique_names().then(|| self.members.id())
+    pub fn factor(&self, index: usize) -> f64 {
+        self.members.factor(index)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.members.id()
+    }
+
+    pub fn learning_id(&self, index: usize) -> Option<u64> {
+        (!self.base_scores.get(index)?.ambiguous).then(|| self.id())
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.members.index_of(name)
+    }
+
+    pub(super) fn site_index(&self, node: &Arc<str>, default: Option<usize>) -> Option<usize> {
+        // With duplicate names the first occurrence wins even if a later one is the default.
+        if let Some(index) = default
+            && self.name(index).is_some_and(|name| Arc::ptr_eq(name, node))
+            && self.members.has_unique_names()
+        {
+            return Some(index);
+        }
+        #[cfg(test)]
+        SITE_NAME_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+        self.index_of(node)
     }
 }
 
@@ -99,7 +149,7 @@ pub(crate) struct Owner {
 struct Table {
     epoch: u64,
     members_id: u64,
-    base_scores: Arc<[Option<f64>]>,
+    base_scores: Arc<[Probe]>,
 }
 
 impl Owner {
@@ -191,22 +241,14 @@ impl Owner {
         }
         #[cfg(test)]
         TABLE_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let base_scores: Arc<[Option<f64>]> = members
-            .nodes()
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                let score = divide_delay(
-                    node.health().median_delay_for(group.url()),
-                    members.factor(index),
-                );
-                #[cfg(test)]
-                if index == 0 {
-                    fire_candidates_mid_scan();
-                }
-                score
-            })
-            .collect();
+        let base_scores = scores(members, |_index, node| {
+            let delay = node.health().median_delay_for(group.url());
+            #[cfg(test)]
+            if _index == 0 {
+                fire_candidates_mid_scan();
+            }
+            delay
+        });
         let stale_members = slot
             .as_ref()
             .is_some_and(|existing| existing.members_id > members_id);
@@ -349,6 +391,21 @@ impl SmartFlow {
         SmartFlow { taps }
     }
 
+    pub(crate) fn dial_succeeded(&self, now: Stamp, elapsed: Duration) {
+        for (group, tap) in &self.taps {
+            if tap.dial_succeeded(now, elapsed) {
+                group.shared().request_refresh();
+            }
+        }
+    }
+
+    pub fn with_tls(mut self, tls: bool) -> Self {
+        for (_, tap) in &mut self.taps {
+            tap.tls = tls;
+        }
+        self
+    }
+
     pub fn on_upload(&self) {
         for (_, tap) in &self.taps {
             tap.on_upload();
@@ -356,8 +413,17 @@ impl SmartFlow {
     }
 
     pub fn on_download(&self) {
+        self.download(FlowTap::on_download);
+    }
+
+    /// An attached stack reported bytes without the time they were received.
+    pub fn on_reported_download(&self) {
+        self.download(FlowTap::on_reported_download);
+    }
+
+    fn download(&self, answer: impl Fn(&FlowTap) -> Option<Actions>) {
         for (group, tap) in &self.taps {
-            if let Some(actions) = tap.on_download() {
+            if let Some(actions) = answer(tap) {
                 run(group, actions);
             }
         }

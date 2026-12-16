@@ -129,7 +129,7 @@ async fn a_smart_budget_needs_no_heap_for_a_routable_leaf() {
     let chain = [Arc::from("DIRECT"), Arc::from("s")];
     let flow = Rig::flow("example.com");
     rig.out
-        .smart_dial_succeeded(&chain, Duration::from_millis(50));
+        .smart_dial_succeeded(&chain, None, Duration::from_millis(50));
     let budget = || {
         rig.out
             .smart_attempt_budget(&chain, &flow, None, &chain[..1])

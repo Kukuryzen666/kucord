@@ -117,7 +117,7 @@ impl RoutePlan for Plan {
         let inner = inner
             .upgrade()
             .ok_or_else(|| io_error("the tunnel is gone"))?;
-        let (remote, decision) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
+        let (remote, decision, _) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
         tracing::info!("{}", decision.match_text(&flow, &runtime.live()));
         let record = record_of(&flow, &decision, &remote);
         let all_closed = || DialFailure {

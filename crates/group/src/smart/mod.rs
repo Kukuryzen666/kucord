@@ -7,6 +7,7 @@ mod book;
 #[cfg(test)]
 mod diff_tests;
 mod flow;
+mod latency;
 mod node;
 mod owner;
 mod select;
@@ -31,7 +32,6 @@ use std::sync::Mutex;
 pub(crate) use book::take_align_scans;
 use book::{Book, Failure};
 pub use flow::{FlowEnd, FlowTap};
-use node::Rtt;
 #[cfg(test)]
 pub(crate) use node::take_exp2_calls;
 pub use owner::SmartFlow;
@@ -155,7 +155,7 @@ impl SmartState {
             book.is_synced(candidates)
         };
         let tolerance = f64::from(settings.tolerance_ms);
-        let summarize = |book: &Book| {
+        let summarize = |book: &Book, runner_up| {
             select::summarize(
                 &book.nodes,
                 aligned,
@@ -164,68 +164,88 @@ impl SmartState {
                 settings.half_life,
                 book.default.as_deref(),
                 tolerance,
-                touch,
+                runner_up,
             )
         };
-        let precomputed_global = touch.then(|| {
-            let summary = summarize(&book);
+        let mut cached = book.cached(candidates);
+        if touch && cached.is_none() {
+            let summary = summarize(&book, true);
             let default = candidates.name(summary.global);
             let runner_up = summary.runner_up.and_then(|i| candidates.name(i));
             book.track_default_names(default, runner_up, &mut actions);
-            summary.global
-        });
+            book.remember(candidates, summary);
+            cached = Some(summary);
+        }
         if let Some(index) = pin.and_then(|pin| candidates.index_of(pin)) {
             if !select::is_ejected(&book.nodes, aligned, index, candidates.name(index), now) {
                 return (index, finish(&mut book, touch, actions));
             }
             actions.revoke_pin |= touch;
         }
-        let global = || precomputed_global.unwrap_or_else(|| summarize(&book).global);
-        let index = match site {
-            None => global(),
-            Some(site) => {
-                let entry = book.sites.live(site, now);
-                let live = entry.is_some();
-                let index = match entry {
-                    None => global(),
-                    Some(entry) => {
-                        let current = candidates.index_of(&entry.node).filter(|&index| {
-                            !select::is_ejected(
-                                &book.nodes,
-                                aligned,
-                                index,
-                                candidates.name(index),
-                                now,
-                            )
-                        });
-                        if let Some(index) = current
-                            && (entry.problem || !entry.is_demoted(&entry.node))
-                        {
-                            index
-                        } else {
-                            let rows =
-                                select::rows(&book.nodes, now, candidates, settings.half_life);
-                            select::site_choice(
-                                &rows,
-                                entry,
-                                book.default.as_deref(),
-                                tolerance,
-                                global(),
-                            )
-                        }
-                    }
-                };
-                if touch && let Some(name) = candidates.name(index) {
-                    if live {
-                        book.sites.renew(site, now);
-                        book.sites.set_node(site, name);
-                    } else {
-                        book.sites.insert(site, name, now);
-                    }
+        let summary = |runner_up| cached.unwrap_or_else(|| summarize(&book, runner_up));
+        let entry = site.and_then(|site| book.sites.live(site, now));
+        let live = entry.is_some();
+        let (index, trial) = if let Some(entry) = entry {
+            let current = candidates
+                .site_index(&entry.node, cached.map(|s| s.global))
+                .filter(|&index| {
+                    !select::is_ejected(&book.nodes, aligned, index, candidates.name(index), now)
+                });
+            if let Some(index) = current
+                && (entry.problem || !entry.is_demoted(&entry.node))
+            {
+                let slower = entry
+                    .latency
+                    .as_ref()
+                    .filter(|_| !entry.problem)
+                    .and_then(|l| l.slowdown(candidates.learning_id(index), now));
+                if let Some((reason, ms)) = slower
+                    && let Some(next) = summary(true).faster(
+                        &book.nodes,
+                        candidates,
+                        entry,
+                        now,
+                        ms / candidates.factor(index),
+                        settings,
+                    )
+                {
+                    (next, Some(reason))
+                } else {
+                    (index, None)
                 }
-                index
+            } else {
+                let rows = select::rows(&book.nodes, now, candidates, settings.half_life);
+                let index = select::site_choice(
+                    &rows,
+                    entry,
+                    book.default.as_deref(),
+                    tolerance,
+                    summary(false).global,
+                );
+                (index, None)
             }
+        } else {
+            (summary(false).global, None)
         };
+        if touch
+            && let Some(site) = site
+            && let Some(name) = candidates.name(index)
+        {
+            let entry = if live {
+                book.sites.renew(site, now)
+            } else {
+                Some(book.sites.insert(site, name, now))
+            };
+            if let Some(entry) = entry {
+                entry.select(
+                    name,
+                    candidates.learning_id(index),
+                    candidates.probe_ms(index),
+                    trial,
+                    self.flows.load(Ordering::Relaxed),
+                );
+            }
+        }
         (index, finish(&mut book, touch, actions))
     }
 
@@ -277,10 +297,14 @@ impl SmartState {
         actions
     }
 
-    pub fn dial_succeeded(&self, now: Stamp, node: &str, elapsed: Duration) {
-        let mut book = lock(&self.book);
-        let node = book.arc(node);
-        Rtt::observe(&mut book.node_mut(&node, now).connect, elapsed);
+    pub fn dial_succeeded(
+        &self,
+        now: Stamp,
+        node: &Arc<str>,
+        site: Option<(&Arc<str>, u64)>,
+        elapsed: Duration,
+    ) -> bool {
+        lock(&self.book).dial_succeeded(now, node, site, elapsed, &self.settings)
     }
 
     #[cfg(test)]
@@ -378,7 +402,7 @@ impl SmartState {
     }
 
     /// How long until the choice a read-only pick without a site makes can change with time alone: the soonest
-    /// end of an ejection, or the first time decaying penalties carry another member past the chosen one. `None`
+    /// end of an ejection or dial correction, or the first time decaying penalties change the winner. `None`
     /// when only evidence, a test or a member change can change it.
     pub fn next_change(
         &self,
@@ -487,9 +511,14 @@ impl SmartState {
         lock(&self.book).flow_uploaded(flow, now);
     }
 
-    pub(super) fn flow_answered(&self, flow: &flow::FlowRef<'_>, now: Stamp) -> Actions {
+    pub(super) fn flow_answered(
+        &self,
+        flow: &flow::FlowRef<'_>,
+        now: Stamp,
+        elapsed: Option<Duration>,
+    ) -> Actions {
         let mut book = lock(&self.book);
-        let actions = book.flow_answered(flow, now, &self.settings);
+        let actions = book.flow_answered(flow, now, &self.settings, elapsed);
         book.finish(actions)
     }
 

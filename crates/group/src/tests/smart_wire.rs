@@ -159,8 +159,9 @@ async fn a_tls_flow_the_remote_closed_first_without_a_byte_demotes_the_node_for_
     let site: Arc<str> = Arc::from("one.org");
     let flow = rig
         .out
-        .smart_flow(&chain(&["a", "s"]), &site, true)
-        .expect("the chain has a smart group");
+        .smart_flow(&chain(&["a", "s"]), &site)
+        .expect("the chain has a smart group")
+        .with_tls(true);
     flow.on_upload();
     flow.finish(FlowEnd {
         download: 0,
@@ -179,8 +180,9 @@ async fn a_flow_that_got_its_bytes_demotes_nothing() {
     let site: Arc<str> = Arc::from("one.org");
     let flow = rig
         .out
-        .smart_flow(&chain(&["a", "s"]), &site, true)
-        .expect("the chain has a smart group");
+        .smart_flow(&chain(&["a", "s"]), &site)
+        .expect("the chain has a smart group")
+        .with_tls(true);
     flow.on_upload();
     flow.on_download();
     flow.finish(FlowEnd {
@@ -192,7 +194,7 @@ async fn a_flow_that_got_its_bytes_demotes_nothing() {
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     assert!(
         rig.out
-            .smart_flow(&chain(&["a", "DIRECT"]), &site, true)
+            .smart_flow(&chain(&["a", "DIRECT"]), &site)
             .is_none()
     );
 }
@@ -271,10 +273,11 @@ async fn a_redial_budget_waits_for_a_connect_sample_and_is_at_least_a_second() {
     assert_eq!(budget(&rig, &on_a, &tried), None);
     assert_eq!(budget(&rig, &chain(&["a", "DIRECT"]), &tried), None);
     rig.out
-        .smart_dial_succeeded(&on_a, Duration::from_millis(200));
+        .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     assert_eq!(budget(&rig, &on_a, &tried), Some(Duration::from_secs(1)));
     for _ in 0..3 {
-        rig.out.smart_dial_succeeded(&on_a, Duration::from_secs(4));
+        rig.out
+            .smart_dial_succeeded(&on_a, None, Duration::from_secs(4));
     }
     let slow = budget(&rig, &on_a, &tried).expect("a sample exists");
     assert!(slow > Duration::from_secs(4), "{slow:?}");
@@ -286,7 +289,7 @@ async fn the_last_member_left_and_a_pinned_group_get_no_budget() {
     let rig = Rig::new(&config());
     let on_a = chain(&["a", "s"]);
     rig.out
-        .smart_dial_succeeded(&on_a, Duration::from_millis(200));
+        .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     assert!(budget(&rig, &on_a, &chain(&["a", "b"])).is_some());
     assert_eq!(
         budget(&rig, &on_a, &chain(&["c", "b", "a"])),
@@ -303,7 +306,7 @@ async fn an_ejected_member_left_untried_does_not_cut_an_attempt_short() {
     let rig = Rig::new(&config());
     let on_a = chain(&["a", "s"]);
     rig.out
-        .smart_dial_succeeded(&on_a, Duration::from_millis(200));
+        .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     for _ in 0..5 {
         rig.out.smart_dial_failed(
             &chain(&["b", "s"]),

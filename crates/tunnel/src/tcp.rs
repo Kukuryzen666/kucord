@@ -15,7 +15,7 @@ use concord_common::{
     EndReason, FlowMeta, InboundInfo, InboundKind, Network, Stream,
 };
 use concord_dns::UpstreamLookup;
-use concord_group::Touch;
+use concord_group::{SmartFlow, Touch};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, timeout_at};
@@ -60,8 +60,7 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
         flow,
         stream,
         head,
-        remote,
-        decision,
+        dialed: (remote, decision, tap),
     })) = set_up(&inner, runtime, meta, stream, accepted)
         .with_cancellation_token(&closing)
         .await
@@ -78,8 +77,8 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
         return;
     };
     let tracked = registration.tracked();
-    let tap = smart::tap(&runtime, &flow, &decision, &head);
     drop(runtime);
+    let tap = tap.map(|tap| smart::classify(tap, &head));
     let local: BoxStream = if head.is_empty() {
         stream
     } else {
@@ -118,9 +117,10 @@ struct SetUp {
     flow: FlowState,
     stream: BoxStream,
     head: Bytes,
-    remote: BoxStream,
-    decision: Decision,
+    dialed: Dialed,
 }
+
+pub(crate) type Dialed = (BoxStream, Decision, Option<SmartFlow>);
 
 async fn set_up(
     inner: &Arc<Inner>,
@@ -191,7 +191,7 @@ async fn set_up(
         accepted + FIRST_BYTES_WINDOW,
     )
     .await;
-    let (remote, decision) = match dialed {
+    let dialed = match dialed {
         Ok(dialed) => dialed,
         Err(FailedDial {
             error,
@@ -209,8 +209,7 @@ async fn set_up(
         flow,
         stream,
         head,
-        remote,
-        decision,
+        dialed,
     })
 }
 
@@ -222,7 +221,7 @@ async fn dial_reading_first_bytes(
     stream: &mut BoxStream,
     head: &mut Bytes,
     until: Instant,
-) -> Result<(BoxStream, Decision), FailedDial> {
+) -> Result<Dialed, FailedDial> {
     let live = runtime.live();
     // Pinned before the branch: moved into one arm or the other, it would be held twice.
     let mut dialing = pin!(dial_traced(inner, runtime, flow, &live));
@@ -292,7 +291,7 @@ pub(crate) async fn dial_traced(
     runtime: &Arc<Runtime>,
     flow: &mut FlowState,
     live: &LiveOptions,
-) -> Result<(BoxStream, Decision), FailedDial> {
+) -> Result<Dialed, FailedDial> {
     let decision = route_traced(runtime, flow, live).await?;
     dial_decided(inner, runtime, flow, decision).await
 }
@@ -315,7 +314,7 @@ pub(crate) async fn dial_decided(
     runtime: &Arc<Runtime>,
     flow: &mut FlowState,
     decision: Decision,
-) -> Result<(BoxStream, Decision), FailedDial> {
+) -> Result<Dialed, FailedDial> {
     let dst = stream_target(runtime, flow, &decision);
     dial_to(inner, runtime, flow, decision, dst, None).await
 }
@@ -327,7 +326,7 @@ async fn dial_to(
     decision: Decision,
     dst: Address,
     upstream: Option<Upstream<'_>>,
-) -> Result<(BoxStream, Decision), FailedDial> {
+) -> Result<Dialed, FailedDial> {
     flow.timing.mark(ConnStep::DialStart);
     let (dialed, queries) = traced(async {
         if decision.smart {
@@ -349,7 +348,7 @@ async fn dial_plain(
     flow: &mut FlowState,
     mut decision: Decision,
     dst: &Address,
-) -> Result<(BoxStream, Decision), FailedDial> {
+) -> Result<Dialed, FailedDial> {
     let deadline = Instant::now() + DIAL_TIMEOUT;
     let outcome = dial_once(runtime, flow, &mut decision, dst, deadline).await;
     let kind = decision.leaf.info().kind;
@@ -358,7 +357,7 @@ async fn dial_plain(
             let remote = runtime
                 .outbounds
                 .watch_first_write(&decision.chain, kind, remote);
-            Ok((remote, decision))
+            Ok((remote, decision, None))
         }
         Err(err) => {
             runtime
@@ -515,7 +514,7 @@ pub(crate) async fn dial_inner(
     } else {
         stream_target(runtime, &mut flow, &decision)
     };
-    let (remote, decision) = dial_to(inner, runtime, &mut flow, decision, dst, upstream)
+    let (remote, decision, _) = dial_to(inner, runtime, &mut flow, decision, dst, upstream)
         .await
         .map_err(|failed| failed.error)?;
     tracing::info!("{}", decision.match_text(&flow, &own.live));

@@ -254,6 +254,41 @@ async fn a_slow_flow_that_ends_after_three_seconds_counts_even_when_cancelled() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_download_total_answers_once_without_a_latency_sample() {
+    let state = state();
+    let t0 = base();
+    let names = names(&["a", "b"]);
+    let cands = cands(&names, &[10, 20]);
+    pick(&state, t0, Some("x"), &cands);
+    timeout(&state, t0, "a", true);
+    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    tap.on_upload();
+    advance(Duration::from_secs(1)).await;
+    let now = base();
+    let before = penalty(&state, "a", now);
+    assert_eq!(tap.on_reported_download(), Some(booked()));
+    let after = penalty(&state, "a", now);
+    assert!(after < before);
+    assert_eq!(tap.on_reported_download(), None);
+    assert_eq!(tap.on_download(), None);
+    {
+        let book = lock(&state.book);
+        let site = book.sites.live("x", now).unwrap();
+        assert!(site.flows.is_empty());
+        assert_eq!(site.srtt("a"), None);
+    }
+    assert_eq!(
+        tap.finish(FlowEnd {
+            download: 7,
+            remote_first: None,
+            cancelled: true,
+        }),
+        Actions::default()
+    );
+    assert_eq!(penalty(&state, "a", now), after);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_download_books_a_success_and_answers_the_flow() {
     let state = state();
     let t0 = base();

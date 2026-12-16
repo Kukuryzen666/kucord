@@ -99,6 +99,47 @@ files a line names are checked when the section is applied.
 On macOS and Linux, SIGHUP reads the profile again. A profile that fails validation leaves the running configuration
 in place, and the error is logged.
 
+## Smart Groups
+
+Use a `smart` group to pick a member for new connections from both URL tests and recent traffic. For example,
+this group prefers `East` by dividing its delay by 1.5. Replace the member names and test URL with your own.
+
+```yaml
+proxy-groups:
+  - name: Auto
+    type: smart
+    proxies: [East, West]
+    url: https://example.org/
+    interval: 300
+    tolerance: 20
+    policy-priority: '^East$:1.5'
+```
+
+The dashboard's `now` shows the first choice for a new site. Lower scores win. The group starts with the median
+successful probe delay, applies the priority factor and adds a penalty for failures. It keeps the previous choice
+while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you clear the
+selection or the member is ejected. The dashboard shows the pin as `fixed`.
+
+- **Slow connections across sites.** Two consecutive slow TCP dials through the same member to different sites
+  raise its delay to at least the shorter of the two times, before applying the priority factor. Each dial must
+  succeed, take more than three times the probe delay and exceed it by more than `tolerance`. A normal dial clears
+  the correction. It also expires after one `interval` without fresh confirmation (300 seconds without a schedule).
+  This affects both new TCP sites and UDP.
+- **One slow site.** TCP remembers a member for an hour after each use, by registrable domain or destination IP.
+  Faster probes elsewhere alone leave it there. If two dials in a row or two TLS first responses in a row exceed
+  both thresholds above against the site's best time on that member, the next connection can try the default or
+  runner-up. The group takes the shorter of the two slow times and divides it by the current member's priority
+  factor. The alternative's score must beat that value by more than `tolerance`. If the new member is also slow,
+  the site stops trying alternatives for slowness until that same measure recovers. UDP keeps no per-site history.
+
+A dial or first response counts only while the site keeps the same binding to that member from the start of
+the dial. A retry or a manual pin can use a member outside that binding. When the user-space TUN stack takes
+over a connection, its byte totals confirm a response without giving the group a first-response time.
+Existing connections keep running. Learning stays in memory and resets on a network or membership change.
+If two providers use the same member name, the group skips latency learning for that name. Give members unique
+names to let the group learn from each one. Transfer speed after the first byte has no effect.
+See [compatibility](compatibility.md) for unsupported model and data collection options.
+
 ## The Home Directory
 
 The home directory (`-d`, default `~/.config/concord`) holds:

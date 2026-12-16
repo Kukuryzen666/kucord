@@ -14,7 +14,7 @@ use crate::flow::FlowState;
 use crate::route::Decision;
 use crate::runtime::{Inner, Runtime};
 use crate::table::Tracked;
-use crate::tcp::{DIAL_TIMEOUT, FailedDial, dial_once};
+use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
 
 /// The first attempt plus at most four more.
 const MAX_ATTEMPTS: usize = 5;
@@ -35,6 +35,11 @@ impl Meter for SmartMeter<'_> {
         self.tracked.downloaded(bytes);
         self.flow.on_download();
     }
+
+    fn on_reported_download(&self, bytes: u64) {
+        self.tracked.downloaded(bytes);
+        self.flow.on_reported_download();
+    }
 }
 
 pub(crate) fn flow_end(outcome: &RelayOutcome) -> FlowEnd {
@@ -47,19 +52,8 @@ pub(crate) fn flow_end(outcome: &RelayOutcome) -> FlowEnd {
     }
 }
 
-pub(crate) fn tap(
-    runtime: &Runtime,
-    flow: &FlowState,
-    decision: &Decision,
-    head: &[u8],
-) -> Option<SmartFlow> {
-    if !decision.smart {
-        return None;
-    }
-    let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref())?;
-    runtime
-        .outbounds
-        .smart_flow(&decision.chain, &site, head.first() == Some(&TLS_RECORD))
+pub(crate) fn classify(tap: SmartFlow, head: &[u8]) -> SmartFlow {
+    tap.with_tls(head.first() == Some(&TLS_RECORD))
 }
 
 fn attempt_deadline(started: Instant, overall: Instant, budget: Option<Duration>) -> Instant {
@@ -89,6 +83,21 @@ struct Slow {
 }
 
 impl Attempt<'_> {
+    fn connected(
+        &self,
+        remote: BoxStream,
+        decision: Decision,
+        tap: Option<SmartFlow>,
+        elapsed: Duration,
+    ) -> Dialed {
+        let outbounds = &self.runtime.outbounds;
+        let tap = tap.filter(|_| decision.smart);
+        outbounds.smart_dial_succeeded(&decision.chain, tap.as_ref(), elapsed);
+        let kind = decision.leaf.info().kind;
+        let remote = outbounds.watch_first_write(&decision.chain, kind, remote);
+        (remote, decision, tap)
+    }
+
     fn report_failure(
         &self,
         decision: &Decision,
@@ -139,25 +148,22 @@ pub(crate) async fn dial(
     mut decision: Decision,
     mut dst: Address,
     mut upstream: Option<Upstream<'_>>,
-) -> Result<(BoxStream, Decision), FailedDial> {
-    let outbounds = &runtime.outbounds;
+) -> Result<Dialed, FailedDial> {
     let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
-    let attempt = Attempt {
-        inner,
-        runtime,
-        site: site.as_deref(),
-    };
     let overall = Instant::now() + DIAL_TIMEOUT;
-    let mut tried: Vec<Arc<str>> = outbounds
+    let mut tried: Vec<_> = runtime
+        .outbounds
         .smart_member(&decision.chain)
         .into_iter()
         .collect();
-    let mut attempts = 1;
     let mut slow = Vec::new();
     loop {
+        let tap = site
+            .as_ref()
+            .and_then(|site| runtime.outbounds.smart_flow(&decision.chain, site));
         let started = Instant::now();
-        let budget = if attempts < MAX_ATTEMPTS {
-            outbounds.smart_attempt_budget(
+        let budget = if tried.len() < MAX_ATTEMPTS {
+            runtime.outbounds.smart_attempt_budget(
                 &decision.chain,
                 &flow.meta,
                 flow.host.as_deref(),
@@ -169,7 +175,7 @@ pub(crate) async fn dial(
         let deadline = attempt_deadline(started, overall, budget);
         let mut proxied_before = None;
         let outcome = async {
-            if attempts > 1
+            if tried.len() > 1
                 && let Some(dns) = &mut upstream
             {
                 dst = match dns.aim(runtime, flow, &decision) {
@@ -182,20 +188,22 @@ pub(crate) async fn dial(
         }
         .await;
         let elapsed = started.elapsed();
+        let attempt = Attempt {
+            inner,
+            runtime,
+            site: site.as_deref(),
+        };
         let err = match outcome {
             Ok(remote) => {
                 attempt.settle(slow, true);
-                outbounds.smart_dial_succeeded(&decision.chain, elapsed);
-                let kind = decision.leaf.info().kind;
-                let remote = outbounds.watch_first_write(&decision.chain, kind, remote);
-                return Ok((remote, decision));
+                return Ok(attempt.connected(remote, decision, tap, elapsed));
             }
             Err(err) => err,
         };
 
         let now = Instant::now();
         let can_retry =
-            attempts < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
+            tried.len() < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
         let mut quiet = None;
         if let Some(before) = proxied_before {
             if can_retry && budget_ran_out(&err, deadline, overall, now) {
@@ -205,7 +213,9 @@ pub(crate) async fn dial(
             }
         }
         let next = if can_retry {
-            outbounds.smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
+            runtime
+                .outbounds
+                .smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
         } else {
             None
         };
@@ -231,7 +241,7 @@ pub(crate) async fn dial(
             flow.network_name(),
             decision.chain_text(),
             flow.remote_text(),
-            attempts + 1
+            tried.len() + 1
         );
         if let Some(proxied_before) = quiet {
             slow.push(Slow {
@@ -246,13 +256,208 @@ pub(crate) async fn dial(
         decision.provider_chain = provider_chain;
         decision.exit_group = exit_group;
         tried.push(member);
-        attempts += 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod attached;
+
     use super::*;
+    use crate::runtime::Tunnel;
+    use crate::sniff::{Dispatcher, DispatcherConfig};
+    use crate::table::ConnTable;
+    use crate::udp::tests::lifecycle::{GateOutbound, test_runtime_with_profile};
+    use concord_common::{DialCx, NullSink, Outbound, OutboundInfo, PacketSession};
+    use concord_group::{DelayTarget, DelayTest, TestUrl};
+    use concord_net::LoopbackGuard;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::sync::{mpsc, oneshot};
+
+    type PendingDial = oneshot::Sender<io::Result<DuplexStream>>;
+
+    async fn next_dial(pending: &mut mpsc::UnboundedReceiver<PendingDial>) -> PendingDial {
+        tokio::time::timeout(DIAL_TIMEOUT, pending.recv())
+            .await
+            .expect("expected the tunnel to start a dial")
+            .unwrap()
+    }
+
+    struct SlowConnect {
+        direct: Arc<GateOutbound>,
+        pending: Option<mpsc::UnboundedSender<PendingDial>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Outbound for SlowConnect {
+        fn info(&self) -> &OutboundInfo {
+            self.direct.info()
+        }
+
+        async fn connect(&self, _: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+            if dst.port() != 80
+                && let Some(pending) = &self.pending
+            {
+                let (accept, stream) = oneshot::channel();
+                pending.send(accept).unwrap();
+                return Ok(Box::new(stream.await.unwrap()?));
+            }
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            if dst.port() == 80 {
+                tokio::spawn(async move {
+                    peer.read_u8().await.unwrap();
+                    peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                });
+            } else {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            Ok(Box::new(stream))
+        }
+
+        async fn associate(
+            &self,
+            _: &DialCx<'_>,
+            _: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            unreachable!()
+        }
+    }
+
+    async fn smart_tunnel(
+        pending: Option<mpsc::UnboundedSender<PendingDial>>,
+    ) -> (Tunnel, Arc<Runtime>) {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let profile = concord_config::load_str(
+            "proxy-groups:
+  - {name: backup, type: select, proxies: [DIRECT]}
+  - {name: s, type: smart, proxies: [DIRECT, backup], url: 'http://probe.test/'}
+  - {name: outer, type: smart, proxies: [s, backup], url: 'http://probe.test/'}
+rules: ['DOMAIN,nested.org,outer', 'MATCH,s']",
+            &Default::default(),
+        )
+        .unwrap();
+        let runtime = test_runtime_with_profile(
+            &tunnel,
+            tunnel.inner(),
+            Arc::new(SlowConnect {
+                direct: GateOutbound::direct(false),
+                pending,
+            }),
+            Dispatcher::new(DispatcherConfig::default()),
+            profile,
+        );
+        let probe = DelayTest::new(
+            Some(runtime.outbounds.clone()),
+            TestUrl::new("http://probe.test/").unwrap(),
+            Default::default(),
+            Duration::from_secs(5),
+        );
+        for name in ["DIRECT", "backup", "s"] {
+            assert_eq!(probe.run(&DelayTarget::Named, name).await.value, 1);
+        }
+        tunnel.set_live(Default::default());
+        (tunnel, runtime)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_slow_successful_tunnel_dials_change_the_next_sites_first_choice() {
+        let (tunnel, runtime) = smart_tunnel(None).await;
+        for (site, expected) in [
+            ("x.org", "DIRECT"),
+            ("y.org", "DIRECT"),
+            ("z.org", "backup"),
+        ] {
+            let mut flow = crate::tcp::inner_flow(&Address::new(site, 443), Network::Tcp, None);
+            let (_, decision, _) =
+                crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &Default::default())
+                    .await
+                    .map_err(|failed| failed.error)
+                    .unwrap();
+            assert_eq!(
+                &*runtime.outbounds.smart_member(&decision.chain).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_still_pending_at_network_change_cannot_lend_its_reply_to_the_new_site() {
+        let (send, mut pending) = mpsc::unbounded_channel();
+        let (tunnel, runtime) = smart_tunnel(Some(send)).await;
+        let group = runtime.outbounds.group("s").unwrap();
+        let outer = runtime.outbounds.group("outer").unwrap();
+        let mut meta =
+            crate::tcp::inner_flow(&Address::new("nested.org", 443), Network::Tcp, None).meta;
+        meta.inbound.kind = concord_common::InboundKind::Socks5;
+        let start = || {
+            let inner = tunnel.inner().clone();
+            let meta = meta.clone();
+            tokio::spawn(async move {
+                let (mut client, stream) = tokio::io::duplex(64);
+                client.write_u8(TLS_RECORD).await.unwrap();
+                client.shutdown().await.unwrap();
+                crate::tcp::handle(inner, meta, Box::new(stream)).await;
+                assert_eq!(client.read_u8().await.unwrap(), 1);
+            })
+        };
+        let answer = |accept: PendingDial, ms| async move {
+            let (mut peer, stream) = tokio::io::duplex(64);
+            accept.send(Ok(stream)).unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), TLS_RECORD);
+            tokio::time::advance(Duration::from_millis(ms)).await;
+            peer.write_u8(1).await.unwrap();
+        };
+        let old = start();
+        let delayed = next_dial(&mut pending).await;
+        runtime.outbounds.network_changed();
+        let fresh = start();
+        answer(next_dial(&mut pending).await, 50).await;
+        fresh.await.unwrap();
+        answer(delayed, 900).await;
+        old.await.unwrap();
+        for (expected, enclosing) in [("DIRECT", "s"), ("backup", "backup")] {
+            let next = start();
+            answer(next_dial(&mut pending).await, 900).await;
+            next.await.unwrap();
+            assert_eq!(group.now(&meta), expected);
+            assert_eq!(outer.now(&meta), enclosing);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_books_the_connect_time_on_the_winning_chain_in_both_smart_groups() {
+        let (send, mut pending) = mpsc::unbounded_channel();
+        let (tunnel, runtime) = smart_tunnel(Some(send)).await;
+        let mut flow = crate::tcp::inner_flow(&Address::new("nested.org", 443), Network::Tcp, None);
+        let live = runtime.live();
+        let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
+        let (result, ()) = tokio::join!(dial, async {
+            let first = next_dial(&mut pending).await;
+            first
+                .send(Err(io::ErrorKind::ConnectionRefused.into()))
+                .unwrap();
+            let retry = next_dial(&mut pending).await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            retry.send(Ok(tokio::io::duplex(64).0)).unwrap();
+        });
+        let (_, decision, _) = result.map_err(|failed| failed.error).unwrap();
+        let chain = &decision.chain;
+        assert_eq!(
+            chain.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            ["DIRECT", "backup", "s", "outer"]
+        );
+        let budget = |chain: &[Arc<str>]| {
+            runtime
+                .outbounds
+                .smart_attempt_budget(chain, &flow.meta, None, &[])
+        };
+        assert_eq!(budget(chain), Some(Duration::from_secs(1)));
+        assert_eq!(budget(&chain[2..]), Some(Duration::from_secs(1)));
+        assert_eq!(budget(&[chain[0].clone(), chain[2].clone()]), None);
+    }
 
     fn outcome(end: RelayEnd, first_finished: Option<Direction>) -> RelayOutcome {
         RelayOutcome {
