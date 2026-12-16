@@ -145,11 +145,15 @@ pub fn set_notice(sink: fn(&str)) {
     let _ = NOTICE.set(sink);
 }
 
-fn notice(warn: bool, message: String) {
-    match NOTICE.get() {
+pub(crate) fn notice(warn: bool, message: String) {
+    let logged = std::panic::catch_unwind(|| match NOTICE.get() {
         Some(sink) => sink(&message),
         None if warn => tracing::warn!("{message}"),
         None => tracing::info!("{message}"),
+    });
+    if let Err(payload) = logged {
+        // The payload's destructor is the logger's code and may panic again, outside this guard.
+        std::mem::forget(payload);
     }
 }
 

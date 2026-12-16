@@ -3,7 +3,7 @@ use std::panic::{UnwindSafe, catch_unwind};
 
 use crate::callback::{Callback, Deliver, Release};
 use crate::dart::{self, DartPort};
-use crate::hub::hub;
+use crate::hub::{hub, notice};
 
 fn guarded<T: Default>(run: impl FnOnce() -> T + UnwindSafe) -> T {
     catch_unwind(run).unwrap_or_default()
@@ -25,7 +25,14 @@ pub unsafe extern "C" fn concord_init_dart_api(data: *const c_void) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn concord_open(port: i64) -> u64 {
     guarded(|| match hub() {
-        Some(hub) if dart::is_initialized() => hub.open(Box::new(DartPort(port))),
+        Some(hub) if dart::is_initialized() => {
+            let session = hub.open(Box::new(DartPort(port)));
+            notice(
+                false,
+                format!("session {session} posts to Dart port {port}"),
+            );
+            session
+        }
         _ => 0,
     })
 }

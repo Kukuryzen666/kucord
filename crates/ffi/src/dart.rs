@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
-use crate::hub::Receiver;
+use crate::hub::{Receiver, notice};
 
 const API_MAJOR: c_int = 2;
 const TYPED_DATA: c_int = 7;
@@ -82,7 +82,22 @@ pub(crate) unsafe fn initialize(data: *const c_void) -> bool {
             // SAFETY: the VM registers this name with the signature of `PostCObject`.
             let post =
                 unsafe { std::mem::transmute::<*const c_void, PostCObject>(current.function) };
-            let _ = POST.set(post);
+            let kept = *POST.get_or_init(|| post);
+            if address(kept) == address(post) {
+                notice(
+                    false,
+                    format!("Dart API linked: Dart_PostCObject at {:p}", address(post)),
+                );
+            } else {
+                notice(
+                    true,
+                    format!(
+                        "Dart API offers Dart_PostCObject at {:p}; keeping {:p} from the first link",
+                        address(post),
+                        address(kept)
+                    ),
+                );
+            }
             return true;
         }
         // SAFETY: the entry just read was not the terminator.
@@ -146,12 +161,28 @@ impl Receiver for DartPort {
         let Some(&post) = POST.get() else {
             return false;
         };
-        if message.len() < EXTERNAL_FROM {
+        let length = message.len();
+        let posted = if length < EXTERNAL_FROM {
             self.post_copy(post, &message)
         } else {
             self.post_external(post, message)
+        };
+        if !posted {
+            notice(
+                true,
+                format!(
+                    "Dart port {}: Dart_PostCObject at {:p} refused a {length}-byte message",
+                    self.0,
+                    address(post)
+                ),
+            );
         }
+        posted
     }
+}
+
+fn address(post: PostCObject) -> *const c_void {
+    post as *const c_void
 }
 
 pub(crate) fn is_initialized() -> bool {

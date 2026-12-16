@@ -20,6 +20,7 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(10);
 const CLOSED_PORT: i64 = 13;
+const LOG_FAILS_PORT: i64 = 23;
 
 struct World {
     _runtime: Runtime,
@@ -344,30 +345,52 @@ mod dart {
         true
     }
 
+    static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record(line: &str) {
+        if line.ends_with(&format!("Dart port {LOG_FAILS_PORT}")) {
+            panic!("the host's log failed");
+        }
+        lock(&NOTICES).push(line.to_owned());
+    }
+
+    fn noticed(line: &str) -> bool {
+        lock(&NOTICES).iter().any(|seen| seen == line)
+    }
+
+    unsafe extern "C" fn other_post(_port: i64, _object: *mut CObject) -> bool {
+        panic!("a later table's Dart_PostCObject must not be used");
+    }
+
+    fn table_with(post: *const c_void) -> *const c_void {
+        let entries = Box::leak(Box::new([
+            Entry {
+                name: c"Dart_PostInteger".as_ptr(),
+                function: std::ptr::null(),
+            },
+            Entry {
+                name: c"Dart_PostCObject".as_ptr(),
+                function: post,
+            },
+            Entry {
+                name: std::ptr::null(),
+                function: std::ptr::null(),
+            },
+        ]));
+        let table = Box::leak(Box::new(Table {
+            major: 2,
+            minor: 6,
+            entries: entries.as_ptr(),
+        }));
+        std::ptr::from_ref(table).cast()
+    }
+
     fn initialize() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let entries = Box::leak(Box::new([
-                Entry {
-                    name: c"Dart_PostInteger".as_ptr(),
-                    function: std::ptr::null(),
-                },
-                Entry {
-                    name: c"Dart_PostCObject".as_ptr(),
-                    function: fake_post as *const c_void,
-                },
-                Entry {
-                    name: std::ptr::null(),
-                    function: std::ptr::null(),
-                },
-            ]));
-            let table = Box::leak(Box::new(Table {
-                major: 2,
-                minor: 6,
-                entries: entries.as_ptr(),
-            }));
+            crate::set_notice(record);
             // SAFETY: the table has the layout of the VM's and ends with a null name.
-            let returned = unsafe { concord_init_dart_api(std::ptr::from_ref(table).cast()) };
+            let returned = unsafe { concord_init_dart_api(table_with(fake_post as *const c_void)) };
             assert_eq!(returned, 0);
         });
     }
@@ -417,6 +440,52 @@ mod dart {
         let mut port = DartPort(CLOSED_PORT);
         assert!(!crate::hub::Receiver::deliver(&mut port, b"small".to_vec()));
         assert!(!crate::hub::Receiver::deliver(&mut port, vec![0; 40_000]));
+
+        let post = fake_post as *const c_void;
+        for length in [5, 40_000] {
+            let line = format!(
+                "Dart port {CLOSED_PORT}: Dart_PostCObject at {post:p} refused a {length}-byte message"
+            );
+            assert!(noticed(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn linking_names_the_post_function_and_a_later_table_cannot_replace_it() {
+        initialize();
+        let first = fake_post as *const c_void;
+        assert!(noticed(&format!(
+            "Dart API linked: Dart_PostCObject at {first:p}"
+        )));
+
+        let other = other_post as *const c_void;
+        // SAFETY: the table has the layout of the VM's and ends with a null name.
+        assert_eq!(unsafe { concord_init_dart_api(table_with(other)) }, 0);
+        let line = format!(
+            "Dart API offers Dart_PostCObject at {other:p}; keeping {first:p} from the first link"
+        );
+        assert!(noticed(&line), "{line}");
+
+        let mut port = DartPort(8);
+        assert!(crate::hub::Receiver::deliver(&mut port, b"kept".to_vec()));
+        assert!(
+            lock(&POSTED)
+                .iter()
+                .any(|(port, _, bytes)| *port == 8 && bytes == b"kept")
+        );
+    }
+
+    #[test]
+    fn a_host_log_that_panics_still_hands_out_the_session() {
+        initialize();
+        world();
+        let session = concord_open(LOG_FAILS_PORT);
+        assert_ne!(session, 0);
+        let bytes = br#"{"jsonrpc":"2.0","id":1,"method":"core.hello","params":{"protocol":{"min":1,"max":1},"client":{"name":"t","version":"0"}}}"#;
+        // SAFETY: the pointer and length describe `bytes`.
+        let returned = unsafe { concord_send(session, bytes.as_ptr(), bytes.len()) };
+        assert_ne!(returned, 0);
+        concord_close(session);
     }
 
     #[test]
@@ -425,6 +494,7 @@ mod dart {
         world();
         let live = concord_open(21);
         assert_ne!(live, 0);
+        assert!(noticed(&format!("session {live} posts to Dart port 21")));
         let bytes = br#"{"jsonrpc":"2.0","id":1,"method":"core.hello","params":{"protocol":{"min":1,"max":1},"client":{"name":"t","version":"0"}}}"#;
         // SAFETY: the pointer and length describe `bytes`.
         let returned = unsafe { concord_send(live, bytes.as_ptr(), bytes.len()) };
