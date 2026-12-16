@@ -300,6 +300,8 @@ mod dart {
 
     #[repr(C)]
     union Payload {
+        as_int64: i64,
+        as_double: f64,
         typed: std::mem::ManuallyDrop<Typed>,
         external: std::mem::ManuallyDrop<External>,
     }
