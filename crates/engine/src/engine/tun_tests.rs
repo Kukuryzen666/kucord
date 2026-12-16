@@ -232,6 +232,50 @@ async fn a_vpn_stop_whose_caller_leaves_still_stops_the_engine() {
 }
 
 #[tokio::test]
+async fn stop_vpn_tun_closes_tracked_connections_and_suspends_tunnel() {
+    let (engine, port, _home, old, gate) = set_up_with_held_close().await;
+    let ticket = engine.life_ticket().unwrap();
+    engine.start_listeners_with(ticket).await.unwrap();
+    assert!(accepts(port).await);
+    assert!(
+        engine
+            .shared
+            .tunnel
+            .runtime_for(concord_common::InboundKind::Tun)
+            .is_some()
+    );
+    let closing = engine.table.closing();
+    let closes_before = engine.table.closes();
+
+    gate.release.notify_one();
+    engine.stop_vpn_tun().await;
+
+    assert!(closing.is_cancelled());
+    assert_eq!(engine.table.closes(), closes_before + 1);
+    assert!(
+        engine
+            .shared
+            .tunnel
+            .runtime_for(concord_common::InboundKind::Tun)
+            .is_none()
+    );
+    assert!(old.wait().now_or_never().is_some());
+    assert!(!engine.is_running());
+
+    // Starting the listeners again on the still-open engine restores tunnel routing.
+    let ticket = engine.life_ticket().unwrap();
+    engine.start_listeners_with(ticket).await.unwrap();
+    assert!(
+        engine
+            .shared
+            .tunnel
+            .runtime_for(concord_common::InboundKind::Tun)
+            .is_some()
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 #[cfg_attr(
     target_os = "linux",
     ignore = "needs root in a network namespace of its own; creates a TUN interface"

@@ -172,6 +172,9 @@ impl Engine {
     pub(super) async fn start_admitted(&self, state: &Option<Applied>) {
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
+            self.shared
+                .tunnel
+                .set_status(concord_tunnel::TunnelStatus::Running);
             if applied.mesh.is_some() {
                 let _ = self
                     .shared
@@ -225,6 +228,11 @@ impl Engine {
         if !self.shared.android {
             self.tun.lock().await.close().await;
             self.faults.set_tun(None);
+        } else {
+            self.shared
+                .tunnel
+                .set_status(concord_tunnel::TunnelStatus::Suspended);
+            self.table.close_all();
         }
         self.reset_resolver_connections();
         self.route.reset(self.is_running());

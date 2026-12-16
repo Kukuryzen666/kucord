@@ -140,6 +140,12 @@ impl Engine {
                 slot.admit(starting).await?;
             }
             if engine.running.load(Ordering::SeqCst) {
+                if state.is_some() {
+                    engine
+                        .shared
+                        .tunnel
+                        .set_status(concord_tunnel::TunnelStatus::Running);
+                }
                 engine.reset_resolver_connections();
                 engine.route.reset(engine.is_running());
             } else {
@@ -157,6 +163,11 @@ impl Engine {
         let state = self.state.clone().lock_owned().await;
         let engine = Arc::clone(self);
         let stopped = self.own.spawn_to_end_join(async move {
+            engine
+                .shared
+                .tunnel
+                .set_status(concord_tunnel::TunnelStatus::Suspended);
+            engine.table.close_all();
             engine.tun.lock().await.close().await;
             if engine.running.load(Ordering::SeqCst) {
                 engine.stop_admitted().await;
