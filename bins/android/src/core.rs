@@ -146,7 +146,7 @@ mod tests {
         let core = Core::<Silent>::new(None).unwrap();
         let (session, inbox) = open(&core);
         let reply = hello(&core, session, &inbox);
-        assert_eq!(reply["result"]["server"]["implementation"], "concord");
+        assert_eq!(reply["result"]["server"]["implementation"], "Kucord");
         assert_eq!(reply["result"]["platform"]["os"], "android");
         assert_eq!(reply["result"]["platform"]["privileged"], false);
         assert_eq!(

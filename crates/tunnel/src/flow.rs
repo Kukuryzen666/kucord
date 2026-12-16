@@ -443,7 +443,7 @@ mod tests {
         }));
         assert_eq!(flow.source_detail(), "10.0.0.1:1000(curl, uid=1000)");
         flow.meta.inbound.kind = InboundKind::Inner;
-        assert_eq!(flow.source_detail(), "concord");
+        assert_eq!(flow.source_detail(), "Kucord");
     }
 
     #[test]

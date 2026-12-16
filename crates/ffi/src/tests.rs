@@ -149,7 +149,7 @@ fn until(mut done: impl FnMut() -> bool) {
 fn a_session_answers_hello_and_ends_when_the_host_closes_it() {
     let host = open();
     let reply = host.hello();
-    assert_eq!(reply["result"]["server"]["implementation"], "concord");
+    assert_eq!(reply["result"]["server"]["implementation"], "Kucord");
     assert_eq!(reply["result"]["protocol"], 1);
 
     concord_close(host.session);
