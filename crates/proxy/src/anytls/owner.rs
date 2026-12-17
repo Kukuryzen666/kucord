@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker, ready};
 
 use concord_common::CoreError;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
@@ -13,7 +13,7 @@ use tokio_util::sync::{CancellationToken, PollSender};
 use super::pool::Pool;
 use super::reader::FrameReader;
 use super::session::{CONTROL_WRITE_TIMEOUT, Role, Session};
-use super::writer::{ControlEnd, Out};
+use super::writer::{ControlEnd, Out, Payload};
 use crate::util::lock;
 
 pub(super) struct SessionCloseGuard(Option<Arc<Session>>);
@@ -126,7 +126,34 @@ struct WriteSide {
     waiter: Option<Waker>,
 }
 
+/// The tasks waiting for a stream's `SYN` to be queued, one per half. A wait for the queue keeps
+/// one waker, so it is given this one, which wakes both.
+#[derive(Default)]
+struct Halves(Mutex<[Option<Waker>; 2]>);
+
+impl Wake for Halves {
+    fn wake(self: Arc<Self>) {
+        let waiting = std::mem::take(&mut *lock(&self.0));
+        waiting.into_iter().flatten().for_each(Waker::wake);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Half {
+    Read,
+    Write,
+}
+
+/// A `SYN` not queued yet and its turn for the queue, which is the stream's: either half takes
+/// it up, and only the stream's end gives it back.
+struct Opening {
+    open: Payload,
+    place: Option<PollSender<Out>>,
+    halves: Arc<Halves>,
+}
+
 enum FlowState {
+    Unopened(Box<Opening>),
     Open(WriteSide),
     CleanEnd,
     RemoteRefused(String),
@@ -141,7 +168,7 @@ impl Default for FlowState {
 
 impl FlowState {
     fn is_open(&self) -> bool {
-        matches!(self, Self::Open(_))
+        matches!(self, Self::Unopened(_) | Self::Open(_))
     }
 }
 
@@ -157,6 +184,61 @@ pub(super) struct Flow {
 }
 
 impl Flow {
+    /// A client stream's flow, whose first read or write is to queue `open`.
+    pub(super) fn opening(open: Payload) -> Self {
+        Flow {
+            gate: Mutex::new(FlowState::Unopened(Box::new(Opening {
+                open,
+                place: None,
+                halves: Arc::default(),
+            }))),
+            ..Flow::default()
+        }
+    }
+
+    /// Ready once the stream's `SYN` is queued.
+    pub(super) fn poll_open(
+        &self,
+        cx: &mut Context<'_>,
+        half: Half,
+        queue: impl FnOnce() -> mpsc::Sender<Out>,
+    ) -> Poll<io::Result<()>> {
+        let mut gate = lock(&self.gate);
+        let opening = match &mut *gate {
+            FlowState::Open(_) => return Poll::Ready(Ok(())),
+            FlowState::Unopened(opening) => opening,
+            _ => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        };
+        if let Some(slot) = lock(&opening.halves.0).get_mut(half as usize) {
+            *slot = Some(cx.waker().clone());
+        }
+        let waker = Waker::from(opening.halves.clone());
+        let place = opening
+            .place
+            .get_or_insert_with(|| PollSender::new(queue()));
+        ready!(place.poll_reserve(&mut Context::from_waker(&waker)))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let mut queued = Ok(());
+        if let FlowState::Unopened(opening) = std::mem::take(&mut *gate) {
+            let Opening {
+                open, mut place, ..
+            } = *opening;
+            if let Some(place) = &mut place {
+                queued = place
+                    .send_item(Out::Payload(open))
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into());
+            }
+            *gate = FlowState::Open(WriteSide {
+                place,
+                waiter: None,
+            });
+        }
+        drop(gate);
+        // The other half may be waiting for this.
+        waker.wake();
+        Poll::Ready(queued)
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         !lock(&self.gate).is_open()
     }
@@ -165,7 +247,8 @@ impl Flow {
         self.cancel.cancelled()
     }
 
-    pub(super) fn close(&self, reason: FlowClose) {
+    /// Whether the stream's `SYN` had been queued, so the peer knows of the stream.
+    pub(super) fn close(&self, reason: FlowClose) -> bool {
         let next = match reason {
             FlowClose::Local | FlowClose::Remote(RemoteClose::Fin) => FlowState::CleanEnd,
             FlowClose::Remote(RemoteClose::Refused(message)) => FlowState::RemoteRefused(message),
@@ -174,12 +257,22 @@ impl Flow {
         let last = std::mem::replace(&mut *lock(&self.gate), next);
         self.cancel.cancel();
         // Outside the gate, as both run other tasks' wakers.
-        if let FlowState::Open(WriteSide { place, waiter }) = last {
-            drop(place);
-            if let Some(waiter) = waiter {
-                waiter.wake();
+        match last {
+            FlowState::Unopened(opening) => {
+                let halves = opening.halves.clone();
+                drop(opening);
+                halves.wake();
+                return false;
             }
+            FlowState::Open(WriteSide { place, waiter }) => {
+                drop(place);
+                if let Some(waiter) = waiter {
+                    waiter.wake();
+                }
+            }
+            _ => {}
         }
+        true
     }
 
     /// Ready once the queue has a place for this stream's next frame. The place belongs to the
@@ -248,10 +341,9 @@ impl Flow {
                 Err(CoreError::TargetRefused(message.clone()).into())
             }
             FlowState::CleanEnd => Ok(()),
-            FlowState::Open(_) | FlowState::Aborted => Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "anytls session closed",
-            )),
+            FlowState::Unopened(_) | FlowState::Open(_) | FlowState::Aborted => Err(
+                io::Error::new(io::ErrorKind::ConnectionReset, "anytls session closed"),
+            ),
         }
     }
 
@@ -373,8 +465,9 @@ impl StreamTable {
     ) -> Option<ClosePlan> {
         let entry = self.map.remove(&sid)?;
         let local = matches!(close, FlowClose::Local);
-        let send_fin = local || matches!(close, FlowClose::Remote(RemoteClose::Refused(_)));
-        entry.flow.close(close);
+        let refused = matches!(close, FlowClose::Remote(RemoteClose::Refused(_)));
+        let opened = entry.flow.close(close);
+        let send_fin = opened && (local || refused);
         let mut release = self.release_action(role, pool);
         if send_fin {
             let deadline = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT;

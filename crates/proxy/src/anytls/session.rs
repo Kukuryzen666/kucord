@@ -32,7 +32,7 @@ use super::owner::{
 };
 use super::padding::{Padding, parse_map};
 use super::pool::Pool;
-use super::reader::{DataTarget, Frame, FrameReader};
+use super::reader::{DataTarget, Frame, FrameReader, OnHeader};
 #[cfg(feature = "server")]
 use super::stream::AnyTlsStream;
 use super::writer::{ControlEnd, FrameWriter, OwnedWriteTry, run_fin_loop, run_write_loop};
@@ -176,16 +176,16 @@ impl Session {
     }
 
     pub(super) fn close(self: &Arc<Self>) {
-        let (removed, lent, writer) = {
+        // A parked writer stays for the write loop, which shuts the connection down.
+        let (removed, lent) = {
             let mut table = lock(&self.streams);
             if self.die.is_cancelled() {
                 return;
             }
             let lent = std::mem::take(&mut *lock(&self.reader));
-            let writer = lock(&self.writer).take();
             let removed = table.close_all();
             self.die.cancel();
-            (removed, lent, writer)
+            (removed, lent)
         };
         let client = match &self.role {
             Role::Client(side) => {
@@ -197,7 +197,6 @@ impl Session {
         };
         drop(removed);
         drop(lent);
-        drop(writer);
         if let Some(side) = client
             && let Some(pool) = side.pool.upgrade()
         {
@@ -205,9 +204,12 @@ impl Session {
         }
     }
 
-    /// Writes a continued frame from the stream's own task while the writer is parked. Once a
-    /// byte is on the wire the frame is committed here: what is left, or its flush, is queued
-    /// before the table is unlocked, so no close of the stream can drop it.
+    /// Writes a continued frame from the stream's own task while the writer is parked. Once the
+    /// sink has been offered the frame it is committed here, since a TLS sink can put records on
+    /// the wire and still return `Pending`: what is left, or its flush, is queued
+    /// with the writer before the table is unlocked, so no close of the stream can drop it and
+    /// the parked slot only ever holds a writer that is between frames. The stream holds the
+    /// queue's only place, so nothing else reaches the write loop meanwhile.
     pub(super) fn try_write_owned(
         self: &Arc<Self>,
         cx: &mut Context<'_>,
@@ -222,27 +224,34 @@ impl Session {
         if !table.holds(sid, flow) {
             return Ok(OwnedWriteTry::Stale);
         }
-        let mut parked = self.writer.try_lock().ok();
-        let Some(writer) = parked.as_mut().and_then(|parked| parked.as_mut()) else {
+        let Ok(mut parked) = self.writer.try_lock() else {
+            return Ok(OwnedWriteTry::Queue);
+        };
+        let Some(mut writer) = parked.take() else {
             return Ok(OwnedWriteTry::Queue);
         };
         let mut sink = std::pin::Pin::new(&mut writer.sink);
         match sink.as_mut().poll_write(cx, frame.as_slice()) {
-            Poll::Pending => return Ok(OwnedWriteTry::Queue),
+            Poll::Pending => {}
             Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-            Poll::Ready(Ok(n)) => frame.consume(n)?,
+            Poll::Ready(Ok(n)) => {
+                frame.consume(n)?;
+                if frame.is_empty()
+                    && let Poll::Ready(result) = sink.poll_flush(cx)
+                {
+                    result?;
+                    *parked = Some(writer);
+                    return Ok(OwnedWriteTry::Done);
+                }
+            }
             Poll::Ready(Err(err)) => return Err(err),
-        }
-        if frame.is_empty()
-            && let Poll::Ready(result) = sink.poll_flush(cx)
-        {
-            return result.map(|()| OwnedWriteTry::Done);
         }
         drop(parked);
         flow.send(|| {
             Out::Payload(Payload::OwnedFrame {
                 frame: frame.take_owned(),
                 kind: OwnedWrite::Continued,
+                writer: Some(writer),
             })
         })?;
         Ok(OwnedWriteTry::Done)
@@ -407,16 +416,25 @@ impl Session {
         }
     }
 
-    fn on_frame_header(&self, cmd: u8) -> bool {
+    fn on_frame_header(&self, cmd: u8) -> OnHeader {
         match (&self.role, cmd) {
             (Role::Client(side), _) => {
                 side.watch.disarm();
-                cmd != CMD_SETTINGS
+                match cmd {
+                    CMD_SETTINGS => OnHeader::Skip,
+                    _ => OnHeader::Take,
+                }
             }
             #[cfg(feature = "server")]
-            (Role::Server(_), CMD_SYNACK | CMD_SERVER_SETTINGS | CMD_UPDATE_PADDING) => false,
+            (Role::Server(_), CMD_SYNACK | CMD_SERVER_SETTINGS | CMD_UPDATE_PADDING) => {
+                OnHeader::Skip
+            }
             #[cfg(feature = "server")]
-            (Role::Server(_), _) => true,
+            (Role::Server(server), CMD_SYN) if !server.settled.load(Ordering::Acquire) => {
+                OnHeader::Refuse
+            }
+            #[cfg(feature = "server")]
+            (Role::Server(_), _) => OnHeader::Take,
         }
     }
 
@@ -553,46 +571,29 @@ impl ClientSession {
         self.side.seq
     }
 
-    pub(super) async fn open_stream(
-        &self,
-        head: Vec<u8>,
-    ) -> io::Result<super::stream::AnyTlsStream> {
+    pub(super) fn open_stream(&self, head: Vec<u8>) -> io::Result<super::stream::AnyTlsStream> {
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
-        let flow = Arc::new(Flow::default());
-        if !head.is_empty() {
-            flow.wrote();
-        }
-        let sid = {
+        let (sid, flow) = {
             let mut table = lock(&self.streams);
             if self.die.is_cancelled() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             let sid = table.alloc_sid();
-            table.map.insert(sid, Entry::new(tx, flow.clone()));
-            sid
-        };
-        // Close the session if open_stream is dropped before returning a stream.
-        let guard = SessionCloseGuard::new(self.session.clone());
-        if self
-            .out
-            .send(Out::Payload(Payload::Open {
+            let wrote = !head.is_empty();
+            // Queued by the stream's first read or write (sing-anytls `session.go:151-162`).
+            let flow = Arc::new(Flow::opening(Payload::Open {
                 sid,
                 head,
                 client: self.clone(),
-            }))
-            .await
-            .is_err()
-            || self.is_closed()
-        {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        guard.disarm();
-        Ok(super::stream::AnyTlsStream::new(
-            sid,
-            self.session.clone(),
-            rx,
-            flow,
-        ))
+            }));
+            if wrote {
+                flow.wrote();
+            }
+            table.map.insert(sid, Entry::new(tx, flow.clone()));
+            (sid, flow)
+        };
+        let stream = super::stream::AnyTlsStream::new(sid, self.session.clone(), rx, flow);
+        Ok(stream.opening())
     }
 }
 
@@ -713,6 +714,7 @@ mod tests {
 
     use super::*;
     use crate::anytls::frame::{CMD_PSH, CMD_SYN, CMD_WASTE, HEADER, MAX_FRAME};
+    use crate::anytls::owner::FlowClose;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     impl Session {
@@ -791,7 +793,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let flow = Flow::default();
         let permit = tx.try_reserve_owned().unwrap();
-        flow.close(super::super::owner::FlowClose::Local);
+        flow.close(FlowClose::Local);
         assert!(!flow.commit_chunk(permit, Chunk::Lent));
         assert!(rx.try_recv().is_err());
     }
@@ -883,7 +885,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&session, Vec::new()).await;
         stream.write_all(b"start").await.unwrap();
         assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
         assert_eq!(read_frame(&mut far).await.0, CMD_SYN);
@@ -955,6 +957,223 @@ mod tests {
         session.close();
     }
 
+    mod shutdown_probe {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use tokio::io::{AsyncRead, AsyncWrite};
+
+        use super::*;
+
+        /// A connection that reports the start of its shutdown and can leave it unfinished.
+        struct ShutdownProbe {
+            io: tokio::io::DuplexStream,
+            asked: mpsc::UnboundedSender<()>,
+            stall: bool,
+            dropped: CancellationToken,
+            sink: Arc<SinkGate>,
+        }
+
+        /// How much the connection still accepts, and whether a flush of it finishes.
+        struct SinkGate {
+            room: std::sync::atomic::AtomicUsize,
+            flush_stalls: AtomicBool,
+        }
+
+        impl Drop for ShutdownProbe {
+            fn drop(&mut self) {
+                self.dropped.cancel();
+            }
+        }
+
+        impl AsyncRead for ShutdownProbe {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.io).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for ShutdownProbe {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let room = self.sink.room.load(Ordering::Acquire);
+                let Some(part) = buf.get(..room.min(buf.len())).filter(|it| !it.is_empty()) else {
+                    return Poll::Pending;
+                };
+                let written = ready!(Pin::new(&mut self.io).poll_write(cx, part))?;
+                self.sink.room.fetch_sub(written, Ordering::AcqRel);
+                Poll::Ready(Ok(written))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.sink.flush_stalls.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.io).poll_flush(cx)
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let _ = self.asked.send(());
+                match self.stall {
+                    true => Poll::Pending,
+                    false => Poll::Ready(Ok(())),
+                }
+            }
+        }
+
+        impl concord_common::Stream for ShutdownProbe {}
+
+        struct Idle {
+            session: ClientSession,
+            stream: super::super::super::stream::AnyTlsStream,
+            _far: tokio::io::DuplexStream,
+            shutdowns: mpsc::UnboundedReceiver<()>,
+            dropped: CancellationToken,
+            sink: Arc<SinkGate>,
+        }
+
+        impl Idle {
+            /// Closes the session and waits until nothing holds the connection, then tells
+            /// whether it was asked to shut down first.
+            async fn close_asks_for_a_shutdown(self) -> bool {
+                let Idle {
+                    session,
+                    stream,
+                    _far,
+                    mut shutdowns,
+                    dropped,
+                    ..
+                } = self;
+                session.close();
+                drop((session, stream));
+                tokio::time::timeout(Duration::from_secs(10), dropped.cancelled())
+                    .await
+                    .expect("the connection was kept after its session closed");
+                shutdowns.try_recv().is_ok()
+            }
+        }
+
+        async fn idle_probe(stall: bool) -> Idle {
+            let (near, mut far) = tokio::io::duplex(4096);
+            let (asked, shutdowns) = mpsc::unbounded_channel();
+            let dropped = CancellationToken::new();
+            let sink = Arc::new(SinkGate {
+                room: usize::MAX.into(),
+                flush_stalls: false.into(),
+            });
+            let probe = ShutdownProbe {
+                io: near,
+                asked,
+                stall,
+                dropped: dropped.clone(),
+                sink: sink.clone(),
+            };
+            let pool = Pool::new(false, 0, crate::testing::test_tasks());
+            let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+            let session = Session::start(Box::new(probe), 1, &pool, padding, "");
+            let mut stream = opened(&session, Vec::new()).await;
+            stream.write_all(b"start").await.unwrap();
+            for _ in 0..3 {
+                read_frame(&mut far).await;
+            }
+            let mut frame = relay_buffer(HEADER, b"parks");
+            write_buffer(&mut stream, &mut frame).await.unwrap();
+            assert_eq!(read_frame(&mut far).await.2, b"parks");
+            let mut frame = relay_buffer(HEADER, b"parked");
+            write_buffer(&mut stream, &mut frame).await.unwrap();
+            assert_eq!(read_frame(&mut far).await.2, b"parked");
+            assert!(
+                concord_test_support::eventually(|| lock(&session.writer).is_some()).await,
+                "the writer never parked"
+            );
+            Idle {
+                session,
+                stream,
+                _far: far,
+                shutdowns,
+                dropped,
+                sink,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_session_closed_while_its_writer_is_parked_shuts_the_connection_down() {
+            assert!(idle_probe(false).await.close_asks_for_a_shutdown().await);
+        }
+
+        #[tokio::test]
+        async fn a_session_closed_behind_a_short_inline_write_is_not_shut_down() {
+            let mut idle = idle_probe(false).await;
+            idle.sink.room.store(16, Ordering::Release);
+            let mut frame = relay_buffer(HEADER, &[7; 256]);
+            write_buffer(&mut idle.stream, &mut frame).await.unwrap();
+            assert_eq!(idle.sink.room.load(Ordering::Acquire), 0);
+            assert!(!idle.close_asks_for_a_shutdown().await);
+        }
+
+        #[tokio::test]
+        async fn a_session_closed_behind_an_unflushed_inline_write_is_not_shut_down() {
+            let mut idle = idle_probe(false).await;
+            idle.sink.flush_stalls.store(true, Ordering::Release);
+            let mut frame = relay_buffer(HEADER, &[7; 256]);
+            write_buffer(&mut idle.stream, &mut frame).await.unwrap();
+            assert!(!idle.close_asks_for_a_shutdown().await);
+        }
+
+        #[tokio::test]
+        async fn a_session_closed_behind_a_pending_inline_write_is_not_shut_down() {
+            let mut idle = idle_probe(false).await;
+            idle.sink.room.store(0, Ordering::Release);
+            let mut frame = relay_buffer(HEADER, &[7; 256]);
+            write_buffer(&mut idle.stream, &mut frame).await.unwrap();
+            assert!(!idle.close_asks_for_a_shutdown().await);
+        }
+
+        #[tokio::test]
+        async fn a_session_closed_while_the_write_loop_sends_is_not_shut_down() {
+            let mut idle = idle_probe(false).await;
+            idle.sink.room.store(0, Ordering::Release);
+            let mut frame = relay_buffer(HEADER, &[7; 256]);
+            write_buffer(&mut idle.stream, &mut frame).await.unwrap();
+            let session = idle.session.clone();
+            assert!(
+                concord_test_support::eventually(|| {
+                    lock(&session.writer).is_none()
+                        && session.out.capacity() == session.out.max_capacity()
+                })
+                .await,
+                "the write loop never took the frame"
+            );
+            drop(session);
+            assert!(!idle.close_asks_for_a_shutdown().await);
+        }
+
+        #[tokio::test]
+        async fn a_shutdown_that_never_finishes_holds_the_connection_for_its_deadline() {
+            let mut idle = idle_probe(true).await;
+            tokio::time::pause();
+            idle.session.close();
+            idle.shutdowns
+                .recv()
+                .await
+                .expect("no shutdown was asked for");
+            let asked = tokio::time::Instant::now();
+            idle.dropped.cancelled().await;
+            let held = asked.elapsed();
+            assert!(
+                held >= CONTROL_WRITE_TIMEOUT
+                    && held < CONTROL_WRITE_TIMEOUT + Duration::from_secs(1),
+                "{held:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_writer_finishes_an_accepted_frame_whose_flush_was_pending() {
         let (gate, _peer, ctrl) = make_gate_stream();
@@ -963,7 +1182,7 @@ mod tests {
             write: tokio::io::BufWriter::with_capacity(64, gate.write),
         };
         let (_pool, session) = start_pooled(Box::new(gate), 1, &crate::testing::test_tasks());
-        let mut stream = session.open_stream(b"dst".to_vec()).await.unwrap();
+        let mut stream = opened(&session, b"dst".to_vec()).await;
         let mut cursor = 0;
         wait_for_syn(&ctrl, &mut cursor, 1).await;
         let _ = collect_until_frame(&ctrl, &mut cursor, CMD_PSH, 1).await;
@@ -999,7 +1218,7 @@ mod tests {
             Padding::parse(scheme.as_bytes()).unwrap(),
         ));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&session, Vec::new()).await;
         for (owned, payload) in writes {
             if *owned {
                 let mut buffer = relay_buffer(HEADER, payload);
@@ -1053,13 +1272,223 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_sends_nothing_until_it_is_first_written() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let (_pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+        let mut stream = session.open_stream(b"dst".to_vec()).unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(200), far.read_u8()).await;
+        assert!(
+            early.is_err(),
+            "a frame went out before the stream was used"
+        );
+        stream.write_all(b"data").await.unwrap();
+        assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
+        assert_eq!(read_frame(&mut far).await, (CMD_SYN, 1, Vec::new()));
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"dst".to_vec()));
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"data".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_stream_read_before_it_is_written_is_opened() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let (_pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+        let mut stream = session.open_stream(b"dst".to_vec()).unwrap();
+        let reading = tokio::spawn(async move {
+            let mut greeting = [0; 5];
+            stream.read_exact(&mut greeting).await.map(|_| greeting)
+        });
+        let opened = tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
+            assert_eq!(read_frame(&mut far).await, (CMD_SYN, 1, Vec::new()));
+            assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"dst".to_vec()));
+        });
+        opened.await.expect("reading did not open the stream");
+        far.write_all(&frame(CMD_PSH, 1, b"hello")).await.unwrap();
+        assert_eq!(&reading.await.unwrap().unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_stream_dropped_before_it_is_used_sends_nothing_and_frees_its_session() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let (pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+        drop(session.open_stream(b"dst".to_vec()).unwrap());
+        let early = tokio::time::timeout(Duration::from_millis(200), far.read_u8()).await;
+        assert!(early.is_err(), "a stream nobody used sent a frame");
+        let idle = pool
+            .take_idle()
+            .expect("the session did not go back to the pool");
+        let mut stream = idle.open_stream(b"dst".to_vec()).unwrap();
+        stream.write_all(b"data").await.unwrap();
+        assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
+        assert_eq!(read_frame(&mut far).await, (CMD_SYN, 2, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn split_halves_first_used_together_open_the_stream_once_and_both_go_on() {
+        use concord_common::Stream as _;
+
+        let (mut waiting, stream) = stream_behind_a_full_queue().await;
+        let far = &mut waiting.far;
+        let (mut read_half, mut write_half) = Box::new(stream).into_split();
+        let writing = tokio::spawn(async move {
+            write_half.write_all(b"data").await.unwrap();
+            write_half
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let reading = tokio::spawn(async move {
+            let mut greeting = [0; 5];
+            read_half.read_exact(&mut greeting).await.map(|_| greeting)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let frames = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = Vec::new();
+            while frames.last() != Some(&(CMD_PSH, 2, b"data".to_vec())) {
+                frames.push(read_frame(far).await);
+            }
+            frames
+        });
+        let frames = frames
+            .await
+            .expect("a half stayed asleep behind the stream's open");
+        let syns = frames.iter().filter(|(cmd, ..)| *cmd == CMD_SYN).count();
+        assert_eq!(syns, 1);
+        let _write_half = writing.await.unwrap();
+        far.write_all(&frame(CMD_PSH, 2, b"hello")).await.unwrap();
+        assert_eq!(&reading.await.unwrap().unwrap(), b"hello");
+    }
+
+    /// A client stream whose `SYN` has to wait: the writer is stuck on one frame and another
+    /// holds the queue's only place.
+    struct Waiting {
+        _session: (ClientSession, Arc<Pool>, super::super::stream::AnyTlsStream),
+        far: tokio::io::DuplexStream,
+    }
+
+    async fn stream_behind_a_full_queue() -> (Waiting, super::super::stream::AnyTlsStream) {
+        let (near, mut far) = tokio::io::duplex(16);
+        let (pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+        // The session's first frames are held back until a stream has opened.
+        let mut first = session.open_stream(b"first".to_vec()).unwrap();
+        first.write_all(b"x").await.unwrap();
+        while read_frame(&mut far).await != (CMD_PSH, 1, b"x".to_vec()) {}
+        for _ in 0..2 {
+            let filler = Out::Payload(Payload::Data(frame(CMD_PSH, 9, &[0; 64])));
+            session.out.send(filler).await.unwrap();
+        }
+        assert_eq!(session.out.capacity(), 0);
+        let stream = session.open_stream(b"dst".to_vec()).unwrap();
+        let waiting = Waiting {
+            _session: (session, pool, first),
+            far,
+        };
+        (waiting, stream)
+    }
+
+    async fn frames_through_the_open(far: &mut tokio::io::DuplexStream, sid: u32, waiting: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while read_frame(far).await != (CMD_PSH, sid, b"dst".to_vec()) {}
+        })
+        .await
+        .expect(waiting);
+    }
+
+    #[tokio::test]
+    async fn a_split_reader_opens_the_stream_after_the_write_half_is_dropped() {
+        use concord_common::Stream as _;
+
+        let (mut waiting, stream) = stream_behind_a_full_queue().await;
+        let (mut read_half, write_half) = Box::new(stream).into_split();
+        let reading = tokio::spawn(async move {
+            let mut greeting = [0; 5];
+            read_half.read_exact(&mut greeting).await.map(|_| greeting)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(write_half);
+        let far = &mut waiting.far;
+        frames_through_the_open(far, 2, "the reader stopped waiting for its open").await;
+        far.write_all(&frame(CMD_PSH, 2, b"hello")).await.unwrap();
+        assert_eq!(&reading.await.unwrap().unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_split_writer_opens_the_stream_after_the_read_half_is_dropped() {
+        use concord_common::Stream as _;
+
+        let (mut waiting, stream) = stream_behind_a_full_queue().await;
+        let (read_half, mut write_half) = Box::new(stream).into_split();
+        let writing = tokio::spawn(async move {
+            write_half.write_all(b"data").await.unwrap();
+            write_half
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(read_half);
+        let far = &mut waiting.far;
+        frames_through_the_open(far, 2, "the writer stopped waiting for its open").await;
+        assert_eq!(read_frame(far).await, (CMD_PSH, 2, b"data".to_vec()));
+        drop(writing.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stream_first_read_into_a_buffer_is_opened() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let (_pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+        let mut stream = session.open_stream(b"dst".to_vec()).unwrap();
+        let options = ReadBufferOptions::for_copy(Default::default(), Default::default()).unwrap();
+        let reading = tokio::spawn(async move { read_buffer(&mut stream, options).await });
+        assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
+        frames_through_the_open(&mut far, 1, "a buffer read did not open the stream").await;
+        far.write_all(&frame(CMD_PSH, 1, b"hello")).await.unwrap();
+        assert_eq!(reading.await.unwrap().as_slice(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_stream_first_written_from_a_buffer_is_opened() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let (_pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+        let mut stream = session.open_stream(b"dst".to_vec()).unwrap();
+        let mut buffer = relay_buffer(HEADER, b"data");
+        assert_eq!(write_buffer(&mut stream, &mut buffer).await.unwrap(), 4);
+        frames_through_the_open(&mut far, 1, "a buffer write did not open the stream").await;
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"data".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn an_empty_first_write_opens_the_stream() {
+        use concord_common::Stream as _;
+
+        for how in ["whole", "split", "buffer"] {
+            let (near, mut far) = tokio::io::duplex(4096);
+            let (_pool, session) = start_pooled(Box::new(near), 1, &crate::testing::test_tasks());
+            let mut stream = session.open_stream(b"dst".to_vec()).unwrap();
+            let held: Box<dyn std::any::Any> = match how {
+                "split" => {
+                    let (read_half, mut write_half) = Box::new(stream).into_split();
+                    assert_eq!(write_half.write(&[]).await.unwrap(), 0);
+                    Box::new((read_half, write_half))
+                }
+                "buffer" => {
+                    let mut empty = StreamBuffer::default();
+                    assert_eq!(write_buffer(&mut stream, &mut empty).await.unwrap(), 0);
+                    Box::new(stream)
+                }
+                _ => {
+                    assert_eq!(stream.write(&[]).await.unwrap(), 0);
+                    Box::new(stream)
+                }
+            };
+            frames_through_the_open(&mut far, 1, how).await;
+            drop(held);
+        }
+    }
+
+    #[tokio::test]
     async fn a_stream_opens_with_settings_syn_and_data_then_reuses_the_session() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "meta");
         assert!(pool.register(session.clone(), pool.ticket()));
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = session.open_stream(Vec::new()).unwrap();
         stream.write_all(b"hello").await.unwrap();
 
         let (cmd, sid, body) = read_frame(&mut far).await;
@@ -1148,6 +1577,20 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
+    async fn a_server_alerts_on_the_header_of_a_syn_before_the_settings() {
+        let (mut far, _streams) = served();
+        let declared = super::super::frame::header(CMD_SYN, 1, 13);
+        far.write_all(&declared).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut far));
+        let (cmd, sid, body) = answer
+            .await
+            .expect("the alert waited for the declared body");
+        assert_eq!((cmd, sid), (CMD_ALERT, 0));
+        assert_eq!(body, b"client did not send its settings");
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
     async fn a_server_sends_its_scheme_and_version_then_acks_each_stream() {
         let (mut far, mut streams) = served();
         far.write_all(&frame(CMD_SETTINGS, 0, b"v=2\nclient=t\npadding-md5=other"))
@@ -1216,7 +1659,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&session, Vec::new()).await;
         let early: Vec<u8> = (0..MAX_FRAME).map(|i| i.to_le_bytes()[1]).collect();
         far.write_all(&frame(CMD_PSH, 1, &early)).await.unwrap();
         let writer = BufferRequirements {
@@ -1257,7 +1700,7 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), pool.ticket()));
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&session, Vec::new()).await;
         for byte in *b"ab" {
             far.write_all(&frame(CMD_PSH, 1, &[byte])).await.unwrap();
             let mut got = [0];
@@ -1380,7 +1823,7 @@ mod tests {
         far.write_all(&late[50..]).await.unwrap();
         let next = pool.take_idle().unwrap();
         assert_eq!(next.client_seq(), session.client_seq());
-        let mut stream = next.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&next, Vec::new()).await;
         far.write_all(&frame(CMD_PSH, 2, b"next")).await.unwrap();
         let mut got = [0; 4];
         stream.read_exact(&mut got).await.unwrap();
@@ -1413,7 +1856,7 @@ mod tests {
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let session = Session::start(Box::new(near), 1, &pool, padding, "");
             assert!(pool.register(session.clone(), pool.ticket()));
-            let mut stream = session.open_stream(Vec::new()).await.unwrap();
+            let mut stream = opened(&session, Vec::new()).await;
             let data: Vec<u8> = (0..size).map(|i| i.to_le_bytes()[0]).collect();
             tokio::join!(
                 async {
@@ -1444,7 +1887,7 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "meta");
         assert!(pool.register(session.clone(), pool.ticket()));
-        let stream: BoxStream = Box::new(session.open_stream(Vec::new()).await.unwrap());
+        let stream: BoxStream = Box::new(opened(&session, Vec::new()).await);
         let (mut read, mut write) = stream.into_split();
         let reader = tokio::spawn(async move {
             let mut got = [0u8; 5];
@@ -1475,7 +1918,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&session, Vec::new()).await;
         far.write_all(&frame(CMD_SYNACK, 1, b"dial failed"))
             .await
             .unwrap();
@@ -1494,7 +1937,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = session.open_stream(Vec::new()).await.unwrap();
+        let mut stream = opened(&session, Vec::new()).await;
         drop(far);
         assert!(stream.read(&mut [0u8; 4]).await.is_err());
         assert!(session.is_closed());
@@ -1510,7 +1953,7 @@ mod tests {
         let session = Session::start(Box::new(near), 1, &pool, padding, "m");
         assert!(pool.register(session.clone(), pool.ticket()));
 
-        let first = session.open_stream(b"dest1".to_vec()).await.unwrap();
+        let first = opened(&session, b"dest1".to_vec()).await;
         assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
         assert_eq!(read_frame(&mut far).await, (CMD_SYN, 1, Vec::new()));
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"dest1".to_vec()));
@@ -1519,14 +1962,14 @@ mod tests {
         assert_eq!(read_frame(&mut far).await, (CMD_FIN, 1, Vec::new()));
         assert_eq!(read_frame(&mut far).await.0, CMD_WASTE);
 
-        let second = session.open_stream(b"dest2".to_vec()).await.unwrap();
+        let second = opened(&session, b"dest2".to_vec()).await;
         assert_eq!(read_frame(&mut far).await, (CMD_SYN, 2, Vec::new()));
         assert_eq!(read_frame(&mut far).await.0, CMD_WASTE);
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 2, b"dest2".to_vec()));
         drop(second);
         assert_eq!(read_frame(&mut far).await, (CMD_FIN, 2, Vec::new()));
 
-        let third = session.open_stream(b"dest3".to_vec()).await.unwrap();
+        let third = opened(&session, b"dest3".to_vec()).await;
         assert_eq!(read_frame(&mut far).await, (CMD_SYN, 3, Vec::new()));
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 3, b"dest3".to_vec()));
         drop(third);
@@ -1542,7 +1985,7 @@ mod tests {
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), pool.ticket()));
 
-        let mut first = session.open_stream(b"d1".to_vec()).await.unwrap();
+        let mut first = opened(&session, b"d1".to_vec()).await;
         assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
         assert_eq!(read_frame(&mut far).await, (CMD_SYN, 1, Vec::new()));
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"d1".to_vec()));
@@ -1556,7 +1999,7 @@ mod tests {
             }
             tokio::task::yield_now().await;
         };
-        let mut second = reused.open_stream(b"d2".to_vec()).await.unwrap();
+        let mut second = opened(&reused, b"d2".to_vec()).await;
         far.write_all(&frame(CMD_PSH, 2, b"second")).await.unwrap();
         let mut got_second = [0u8; 6];
         second.read_exact(&mut got_second).await.unwrap();
@@ -1873,6 +2316,13 @@ mod tests {
         (stream, peer_write, ctrl)
     }
 
+    /// A stream with its `SYN` queued, for a test of what follows that.
+    async fn opened(session: &ClientSession, head: Vec<u8>) -> super::super::stream::AnyTlsStream {
+        let mut stream = session.open_stream(head).unwrap();
+        assert_eq!(stream.write(&[]).await.unwrap(), 0);
+        stream
+    }
+
     fn start_pooled(conn: BoxStream, seq: u64, tasks: &Tasks) -> (Arc<Pool>, ClientSession) {
         let pool = Pool::new(false, 0, tasks.clone());
         let ticket = pool.ticket();
@@ -1892,7 +2342,7 @@ mod tests {
         let token = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), token.clone());
         let (_pool, session) = start_pooled(Box::new(gate), 1, &tasks);
-        let stream = session.open_stream(b"hdr".to_vec()).await.unwrap();
+        let stream = opened(&session, b"hdr".to_vec()).await;
         let (mut read_half, mut write_half) = Box::new(stream).into_split();
 
         let mut buf = [0u8; 32];
@@ -1936,7 +2386,7 @@ mod tests {
         let token = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), token.clone());
         let (_pool, session) = start_pooled(Box::new(client), 7, &tasks);
-        let stream = session.open_stream(b"hdr".to_vec()).await.unwrap();
+        let stream = opened(&session, b"hdr".to_vec()).await;
         let (mut read_half, mut write_half) = Box::new(stream).into_split();
 
         write_half.write_all(b"ping").await.unwrap();
@@ -1982,78 +2432,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_open_stream_mid_send_cleans_up_table_pool_io_and_tasks() {
-        use tokio_util::task::TaskTracker;
-
-        let (gate, mut peer, ctrl) = make_gate_stream();
+    async fn a_stream_dropped_while_its_syn_waits_for_the_queue_sends_nothing() {
+        let (gate, _peer, ctrl) = make_gate_stream();
         ctrl.block_write.store(true, Ordering::Release);
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), token.clone());
-        let (pool, session) = start_pooled(Box::new(gate), 11, &tasks);
+        let (_pool, session) = start_pooled(Box::new(gate), 11, &crate::testing::test_tasks());
 
-        // First stream flushes buffered `CMD_SETTINGS` + `CMD_SYN` into `GateWrite::poll_write`
-        // where `write_loop` blocks; then occupy the sole `OUT_QUEUE` slot so the next
-        // `open_stream` parks inside `self.out.send(Out::Open)`.
-        let mut s1 = session.open_stream(b"first".to_vec()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), ctrl.write_entered.notified())
-            .await
-            .expect("write_loop did not block in GateWrite::poll_write");
-        s1.write_all(b"fill-queue").await.unwrap();
-        assert_eq!(session.out.capacity(), 0);
-
-        let mut open_fut = Box::pin(session.open_stream(b"dst".to_vec()));
-        let mut parked = false;
-        poll_fn(|cx| {
-            let res = open_fut.as_mut().poll(cx);
-            assert!(res.is_pending(), "open_stream must park on full OUT_QUEUE");
-            parked = lock(&session.streams).map.contains_key(&2);
-            Poll::Ready(())
-        })
-        .await;
-        assert!(
-            parked,
-            "open_stream must have inserted sid 2 before parking"
-        );
-
-        // Cancel the dial future while parked in `out.send(Out::Open)`.
-        drop(open_fut);
-
-        assert!(
-            session.is_closed(),
-            "SessionCloseGuard in open_stream must close session when dial future is dropped"
-        );
-        assert!(
-            lock(&session.streams).map.is_empty(),
-            "cancelled open_stream must leave no table entry"
-        );
-        assert_eq!(
-            pool.session_count(),
-            0,
-            "cancelled open_stream must remove session from pool.all"
-        );
+        // The first stream's SYN holds the writer in the sink and its data the queue's place.
+        let mut first = session.open_stream(b"first".to_vec()).unwrap();
+        first.write_all(b"fill-queue").await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !tracker.is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            while session.out.capacity() != 0 {
+                tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("session tasks did not exit after cancelled open_stream");
-        assert_eq!(
-            Arc::strong_count(&ctrl.written),
-            1,
-            "underlying connection writer half was leaked after cancelled open_stream"
-        );
-        assert!(
-            peer.write_all(b"after-cancel").await.is_err(),
-            "underlying connection reader half was leaked after cancelled open_stream"
-        );
+        .expect("the queue never filled");
+
+        let mut second = session.open_stream(b"dst".to_vec()).unwrap();
+        let mut writing = Box::pin(second.write_all(b"data"));
+        poll_fn(|cx| {
+            assert!(writing.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(writing);
+        drop(second);
+
+        assert!(!session.is_closed());
+        assert!(!lock(&session.streams).map.contains_key(&2));
+        ctrl.unblock_write();
+        first.write_all(b"after").await.unwrap();
+        let mut cursor = 0;
+        loop {
+            let frames = collect_through_frame(&ctrl, &mut cursor, CMD_PSH, 1).await;
+            if frames.last().is_some_and(|(.., body)| body == b"after") {
+                break;
+            }
+        }
+        let frames = parse_wire_frames(&lock(&ctrl.written));
+        assert!(frames.iter().all(|(_, sid, _)| *sid != 2), "{frames:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn closing_a_session_reclaims_the_armed_watchdog_and_transport() {
         let (_pool, session, mut peer, ctrl, mut cursor, tracker) = settle_pooled_v2(12).await;
-        let _stream = session.open_stream(b"dst2".to_vec()).await.unwrap();
+        let _stream = opened(&session, b"dst2".to_vec()).await;
         wait_for_syn(&ctrl, &mut cursor, 2).await;
         assert_eq!(
             tracker.len(),
@@ -2061,7 +2484,7 @@ mod tests {
             "the production writer must have armed the watchdog"
         );
         session.close();
-        assert!(session.open_stream(b"after-close".to_vec()).await.is_err());
+        assert!(session.open_stream(b"after-close".to_vec()).is_err());
         tracker.close();
         tokio::time::timeout(Duration::from_secs(1), tracker.wait())
             .await
@@ -2079,7 +2502,7 @@ mod tests {
         let token = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), token.clone());
         let (_pool, session) = start_pooled(Box::new(client), 13, &tasks);
-        let stream = session.open_stream(b"hdr".to_vec()).await.unwrap();
+        let stream = opened(&session, b"hdr".to_vec()).await;
         drop(stream);
         peer.write_all(&frame(CMD_SYNACK, 1, b"late-err"))
             .await
@@ -2185,7 +2608,7 @@ mod tests {
         let token = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), token.clone());
         let (_pool, session) = start_pooled(Box::new(client), 15, &tasks);
-        let stream = session.open_stream(Vec::new()).await.unwrap();
+        let stream = opened(&session, Vec::new()).await;
         let (mut read_half, _write_half) = Box::new(stream).into_split();
 
         peer.write_all(&frame(CMD_PSH, 1, b"a")).await.unwrap();
@@ -2226,7 +2649,7 @@ mod tests {
         let token = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), token.clone());
         let (_pool, session) = start_pooled(Box::new(client), 16, &tasks);
-        let mut stream = session.open_stream(b"hdr".to_vec()).await.unwrap();
+        let mut stream = opened(&session, b"hdr".to_vec()).await;
 
         let reader_task = tokio::spawn(async move {
             let mut discard = [0u8; 256];
@@ -2617,10 +3040,7 @@ mod tests {
         let session = Session::start(Box::new(gate), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), ticket));
 
-        let mut stream = session
-            .open_stream(b"hello".to_vec())
-            .await
-            .expect("open_stream");
+        let mut stream = opened(&session, b"hello".to_vec()).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while session.out.capacity() == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2719,7 +3139,7 @@ mod tests {
             let ticket = pool.ticket();
             let session = Session::start(Box::new(gate), 1, &pool, padding, "");
             assert!(pool.register(session.clone(), ticket));
-            let stream = session.open_stream(b"dst".to_vec()).await.unwrap();
+            let stream = opened(&session, b"dst".to_vec()).await;
             while session.out.capacity() == 0 || lock(&ctrl.written).is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -2887,7 +3307,7 @@ mod tests {
         );
     }
 
-    /// Takes up to `takes` bytes of one write, none meaning `Pending`, and never flushes.
+    /// Takes up to `takes` bytes of each write, none meaning `Pending`, and never flushes.
     #[cfg(feature = "server")]
     struct Short {
         takes: usize,
@@ -2958,14 +3378,13 @@ mod tests {
             };
             session.finish_remote(1, end);
 
-            if takes == 0 {
-                assert!(matches!(wrote, OwnedWriteTry::Queue));
-                assert_eq!(buffer.as_slice(), payload);
-                assert!(queue.try_recv().is_err());
-                continue;
-            }
             assert!(matches!(wrote, OwnedWriteTry::Done), "{takes}");
-            let Ok(Out::Payload(Payload::OwnedFrame { frame, .. })) = queue.try_recv() else {
+            let Ok(Out::Payload(Payload::OwnedFrame {
+                frame,
+                writer: Some(_),
+                ..
+            })) = queue.try_recv()
+            else {
                 panic!("the rest of the frame was not queued: {takes}, {refused}");
             };
             assert_eq!([lock(&got).as_slice(), frame.as_slice()].concat(), payload);
@@ -2983,7 +3402,7 @@ mod tests {
             let ticket = pool.ticket();
             let session = Session::start(Box::new(gate), 1, &pool, padding, "");
             assert!(pool.register(session.clone(), ticket));
-            let stream = session.open_stream(b"dst".to_vec()).await.unwrap();
+            let stream = opened(&session, b"dst".to_vec()).await;
             while session.out.capacity() == 0 || lock(&ctrl.written).is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -2999,7 +3418,8 @@ mod tests {
             tokio::time::sleep(SLACK).await;
             let next = pool.take_idle().expect("the session is reusable");
             ctrl.unblock_write();
-            let _second = tokio::time::timeout(SLACK, next.open_stream(b"next".to_vec()))
+            let mut second = next.open_stream(b"next".to_vec()).unwrap();
+            tokio::time::timeout(SLACK, second.write_all(b"x"))
                 .await
                 .expect("the ended stream still held the queue")
                 .unwrap();
@@ -3082,10 +3502,11 @@ mod tests {
         let mut reader = FrameReader::new(Box::new(client));
         async fn read_heart(reader: &mut FrameReader, expected: u32) {
             loop {
-                let frame =
-                    poll_fn(|cx| reader.poll_frame(cx, |_| true, |_| DataTarget::Read(None)))
-                        .await
-                        .expect("client frame read failed");
+                let frame = poll_fn(|cx| {
+                    reader.poll_frame(cx, |_| OnHeader::Take, |_| DataTarget::Read(None))
+                })
+                .await
+                .expect("client frame read failed");
                 if let Frame::Control {
                     cmd: CMD_HEART_RESPONSE,
                     sid,
@@ -3130,9 +3551,10 @@ mod tests {
         drop(writer);
 
         let mut reader = FrameReader::new(Box::new(reader_side));
-        let f1 = poll_fn(|cx| reader.poll_frame(cx, |_| true, |_| DataTarget::Read(None)))
-            .await
-            .unwrap();
+        let f1 =
+            poll_fn(|cx| reader.poll_frame(cx, |_| OnHeader::Take, |_| DataTarget::Read(None)))
+                .await
+                .unwrap();
         assert!(matches!(
             f1,
             Frame::Control {
@@ -3141,9 +3563,10 @@ mod tests {
                 ref payload
             } if payload.is_empty()
         ));
-        let f2 = poll_fn(|cx| reader.poll_frame(cx, |_| true, |_| DataTarget::Read(None)))
-            .await
-            .unwrap();
+        let f2 =
+            poll_fn(|cx| reader.poll_frame(cx, |_| OnHeader::Take, |_| DataTarget::Read(None)))
+                .await
+                .unwrap();
         assert!(matches!(
             f2,
             Frame::Control {
@@ -3152,9 +3575,10 @@ mod tests {
                 ref payload
             } if payload.is_empty()
         ));
-        let f3 = poll_fn(|cx| reader.poll_frame(cx, |_| true, |_| DataTarget::Read(None)))
-            .await
-            .unwrap();
+        let f3 =
+            poll_fn(|cx| reader.poll_frame(cx, |_| OnHeader::Take, |_| DataTarget::Read(None)))
+                .await
+                .unwrap();
         assert!(matches!(
             f3,
             Frame::Control {
@@ -3163,9 +3587,10 @@ mod tests {
                 ref payload
             } if payload.is_empty()
         ));
-        let f4 = poll_fn(|cx| reader.poll_frame(cx, |_| true, |_| DataTarget::Read(None)))
-            .await
-            .unwrap();
+        let f4 =
+            poll_fn(|cx| reader.poll_frame(cx, |_| OnHeader::Take, |_| DataTarget::Read(None)))
+                .await
+                .unwrap();
         match f4 {
             Frame::Data { sid, payload } => {
                 assert_eq!(sid, 1);
@@ -3434,7 +3859,7 @@ mod tests {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        let _stream = session.open_stream(b"dst".to_vec()).await.unwrap();
+        let _stream = opened(&session, b"dst".to_vec()).await;
 
         let (cmd1, _, _) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut far))
             .await
@@ -3561,9 +3986,9 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(gate), 1, &pool, padding, "");
 
-        let mut s1 = session.open_stream(Vec::new()).await.unwrap();
+        let mut s1 = opened(&session, Vec::new()).await;
         s1.write_all(b"prime").await.unwrap();
-        let s2 = session.open_stream(Vec::new()).await.unwrap();
+        let s2 = opened(&session, Vec::new()).await;
         for _ in 0..2 {
             let mut buf = relay_buffer(HEADER, b"ok");
             assert_eq!(write_buffer(&mut s1, &mut buf).await.unwrap(), 2);
@@ -3625,7 +4050,7 @@ mod tests {
         let limit = concord_transport::MAX_INCOMING_STREAMS;
         let mut streams = Vec::with_capacity(limit + 1);
         for _ in 0..=limit {
-            streams.push(session.open_stream(Vec::new()).await.unwrap());
+            streams.push(opened(&session, Vec::new()).await);
         }
         let last = streams.pop().unwrap();
         drop(streams);
@@ -4138,7 +4563,7 @@ mod tests {
         let tracker = tokio_util::task::TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
         let (pool, session) = start_pooled(Box::new(gate), seq, &tasks);
-        let s1 = session.open_stream(b"dst1".to_vec()).await.unwrap();
+        let s1 = opened(&session, b"dst1".to_vec()).await;
         peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2"))
             .await
             .unwrap();
@@ -4172,7 +4597,7 @@ mod tests {
             let mut cursor = 0;
             let _ = collect_until_heart(&ctrl, &mut cursor, 10).await;
             assert_eq!(session.peer_version(), 2);
-            let _s1 = session.open_stream(b"dst1".to_vec()).await.unwrap();
+            let _s1 = opened(&session, b"dst1".to_vec()).await;
             wait_for_syn(&ctrl, &mut cursor, 1).await;
             assert_eq!(tracker.len(), 3, "sid 1 must not spawn watchdog task");
             tokio::time::advance(WATCH_EXPECTED + Duration::from_secs(1)).await;
@@ -4186,7 +4611,7 @@ mod tests {
             let tracker = tokio_util::task::TaskTracker::new();
             let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
             let (pool, session) = start_pooled(Box::new(gate), 2, &tasks);
-            let s1 = session.open_stream(b"dst1".to_vec()).await.unwrap();
+            let s1 = opened(&session, b"dst1".to_vec()).await;
             peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=1"))
                 .await
                 .unwrap();
@@ -4200,7 +4625,7 @@ mod tests {
             let _ = collect_until_frame(&ctrl, &mut cursor, CMD_FIN, 1).await;
             let session = pool.take_idle().unwrap();
 
-            let s2 = session.open_stream(b"dst2".to_vec()).await.unwrap();
+            let s2 = opened(&session, b"dst2".to_vec()).await;
             wait_for_syn(&ctrl, &mut cursor, 2).await;
             assert_eq!(tracker.len(), 3, "v1 peer must not spawn watchdog task");
             tokio::time::advance(WATCH_EXPECTED + Duration::from_secs(1)).await;
@@ -4227,7 +4652,7 @@ mod tests {
             drop(s2);
             let _ = collect_until_frame(&ctrl, &mut cursor, CMD_FIN, 2).await;
             let session = pool.take_idle().unwrap();
-            let _s3 = session.open_stream(b"dst3".to_vec()).await.unwrap();
+            let _s3 = opened(&session, b"dst3".to_vec()).await;
             wait_for_syn(&ctrl, &mut cursor, 3).await;
             assert_eq!(tracker.len(), 4, "saturated v=255 must arm watchdog");
         }
@@ -4238,7 +4663,7 @@ mod tests {
             let tracker = tokio_util::task::TaskTracker::new();
             let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
             let (_pool, session) = start_pooled(Box::new(gate), 3, &tasks);
-            let mut s1 = session.open_stream(b"dst1".to_vec()).await.unwrap();
+            let mut s1 = opened(&session, b"dst1".to_vec()).await;
             peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2"))
                 .await
                 .unwrap();
@@ -4257,7 +4682,8 @@ mod tests {
             s1.write_all(b"fill").await.unwrap();
             assert_eq!(session.out.capacity(), 0);
 
-            let mut open2 = Box::pin(session.open_stream(b"dst2".to_vec()));
+            let mut s2 = session.open_stream(b"dst2".to_vec()).unwrap();
+            let mut open2 = Box::pin(s2.write_all(b"x"));
             poll_fn(|cx| {
                 assert!(open2.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -4273,7 +4699,7 @@ mod tests {
             );
             assert_eq!(tracker.len(), 3);
             ctrl.unblock_write();
-            let _s2 = open2.await.unwrap();
+            open2.await.unwrap();
             wait_for_syn(&ctrl, &mut cursor, 2).await;
             assert_eq!(tracker.len(), 4);
         }
@@ -4287,7 +4713,7 @@ mod tests {
             tokio::pin!(write_wait);
             write_wait.as_mut().enable();
 
-            let _s2 = session.open_stream(b"dst2".to_vec()).await.unwrap();
+            let _s2 = opened(&session, b"dst2".to_vec()).await;
             tokio::time::timeout(Duration::from_millis(50), write_wait)
                 .await
                 .expect("send_open(2) did not enter GateWrite");
@@ -4323,7 +4749,7 @@ mod tests {
             super::super::stream::AnyTlsStream,
         ) {
             let (pool, session, peer, ctrl, mut cursor, tracker) = settle_pooled_v2(seq).await;
-            let s2 = session.open_stream(b"dst2".to_vec()).await.unwrap();
+            let s2 = opened(&session, b"dst2".to_vec()).await;
             wait_for_syn(&ctrl, &mut cursor, 2).await;
             assert_eq!(tracker.len(), 4);
             (pool, session, peer, ctrl, cursor, s2)
@@ -4396,7 +4822,7 @@ mod tests {
             drop(s2_3);
             let _ = collect_until_frame(&ctrl3, &mut cur3, CMD_FIN, 2).await;
             let reused3 = pool3.take_idle().unwrap();
-            let _s3 = reused3.open_stream(b"dst3".to_vec()).await.unwrap();
+            let _s3 = opened(&reused3, b"dst3".to_vec()).await;
             wait_for_syn(&ctrl3, &mut cur3, 3).await;
             peer3.write_all(&hdr[6..]).await.unwrap();
             ctrl3.wait_read_bytes(base3 + HEADER).await;
@@ -4418,7 +4844,7 @@ mod tests {
             drop(s2_4);
             let _ = collect_until_frame(&ctrl4, &mut cur4, CMD_FIN, 2).await;
             let reused4 = pool4.take_idle().unwrap();
-            let _s3 = reused4.open_stream(b"dst3".to_vec()).await.unwrap();
+            let _s3 = opened(&reused4, b"dst3".to_vec()).await;
             wait_for_syn(&ctrl4, &mut cur4, 3).await;
             tokio::time::advance(WATCH_EXPECTED + Duration::from_millis(100)).await;
             wait_die(&s4_sess).await;
@@ -4431,7 +4857,7 @@ mod tests {
             let tracker = tokio_util::task::TaskTracker::new();
             let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
             let (_pool, session) = start_pooled(Box::new(gate), 17, &tasks);
-            let mut s1 = session.open_stream(b"dst1".to_vec()).await.unwrap();
+            let mut s1 = opened(&session, b"dst1".to_vec()).await;
             peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2"))
                 .await
                 .unwrap();
@@ -4449,7 +4875,7 @@ mod tests {
             }
             assert!(matches!(*lock(&session.reader), LentReader::Lent { .. }));
 
-            let _s2 = session.open_stream(b"dst2".to_vec()).await.unwrap();
+            let _s2 = opened(&session, b"dst2".to_vec()).await;
             wait_for_syn(&ctrl, &mut cursor, 2).await;
             assert_eq!(tracker.len(), 4);
 

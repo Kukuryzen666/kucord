@@ -91,11 +91,14 @@ impl AnyTls {
             .is_none()
             .then(|| self.pool.take_idle())
             .flatten();
-        let session = match idle {
-            Some(session) => session,
-            None => self.connect_session(cx).await?,
-        };
-        Ok(Box::new(session.open_stream(head).await?))
+        // An idle session may have ended since it was pooled, which is no fault of this dial.
+        if let Some(session) = idle
+            && let Ok(stream) = session.open_stream(head.clone())
+        {
+            return Ok(Box::new(stream));
+        }
+        let session = self.connect_session(cx).await?;
+        Ok(Box::new(session.open_stream(head)?))
     }
 }
 

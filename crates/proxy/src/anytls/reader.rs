@@ -16,6 +16,15 @@ pub(super) enum Frame {
     Control { cmd: u8, sid: u32, payload: Vec<u8> },
 }
 
+/// What to do with a frame, decided on its header.
+pub(super) enum OnHeader {
+    Take,
+    Skip,
+    /// Deliver it without waiting for the body it declares; nothing more is read after it.
+    #[cfg(feature = "server")]
+    Refuse,
+}
+
 pub(super) enum DataTarget {
     Read(Option<ReadBufferOptions>),
     Discard,
@@ -76,7 +85,7 @@ impl FrameReader {
     pub(super) fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
-        on_header: impl Fn(u8) -> bool,
+        on_header: impl Fn(u8) -> OnHeader,
         target: impl Fn(u32) -> DataTarget,
     ) -> Poll<io::Result<Frame>> {
         if let Some(frame) = self.held.take() {
@@ -90,7 +99,21 @@ impl FrameReader {
                         self.filled += ready!(poll_fill(&mut self.source, cx, rest))?;
                     }
                     self.filled = 0;
-                    self.body = start(self.header, &on_header, &target)?;
+                    let [cmd, ..] = self.header;
+                    let retained = match on_header(cmd) {
+                        OnHeader::Take => Some(cmd),
+                        OnHeader::Skip => None,
+                        #[cfg(feature = "server")]
+                        OnHeader::Refuse => {
+                            let [_, a, b, c, d, ..] = self.header;
+                            return Poll::Ready(Ok(Frame::Control {
+                                cmd,
+                                sid: u32::from_be_bytes([a, b, c, d]),
+                                payload: Vec::new(),
+                            }));
+                        }
+                    };
+                    self.body = start(self.header, retained, &target)?;
                 }
                 Some(Body::Data { payload, len, .. }) => {
                     while payload.len() < *len {
@@ -146,11 +169,10 @@ impl FrameReader {
 
 fn start(
     header: [u8; HEADER],
-    on_header: &impl Fn(u8) -> bool,
+    retained_cmd: Option<u8>,
     target: &impl Fn(u32) -> DataTarget,
 ) -> io::Result<Option<Body>> {
     let [cmd, a, b, c, d, hi, lo] = header;
-    let retained_cmd = on_header(cmd).then_some(cmd);
     let sid = u32::from_be_bytes([a, b, c, d]);
     let len = usize::from(u16::from_be_bytes([hi, lo]));
     let after = match retained_cmd {

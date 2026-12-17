@@ -15,7 +15,7 @@ use super::frame::{
     CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, MAX_FRAME, data_frames, frame, header,
 };
 use super::owner::{FinRequest, SessionCloseGuard};
-use super::session::{ClientSession, Session};
+use super::session::{CONTROL_WRITE_TIMEOUT, ClientSession, Session};
 use crate::util::lock;
 
 pub(super) enum OwnedWrite {
@@ -51,6 +51,8 @@ pub(super) enum Payload {
     OwnedFrame {
         frame: StreamBuffer,
         kind: OwnedWrite,
+        /// The writer the frame began on, when part of it is already the connection's.
+        writer: Option<FrameWriter>,
     },
 }
 
@@ -258,8 +260,14 @@ pub(super) async fn next_write(
     }
     poll_fn(|cx| {
         let mut slot = lock(shared);
-        let out = ready!(queue.poll_recv(cx));
-        Poll::Ready(out.and_then(|out| slot.take().map(|writer| (out, writer))))
+        let Some(mut out) = ready!(queue.poll_recv(cx)) else {
+            return Poll::Ready(None);
+        };
+        let carried = match &mut out {
+            Out::Payload(Payload::OwnedFrame { writer, .. }) => writer.take(),
+            _ => None,
+        };
+        Poll::Ready(carried.or_else(|| slot.take()).map(|writer| (out, writer)))
     })
     .await
 }
@@ -283,20 +291,36 @@ pub(super) async fn run_fin_loop(session: Arc<Session>, mut fin_rx: mpsc::Receiv
     }
 }
 
+/// Takes the parked writer with the write loop, which may be dropped before it sees the close.
+struct Unpark(Arc<Session>);
+
+impl Drop for Unpark {
+    fn drop(&mut self) {
+        drop(lock(&self.0.writer).take());
+    }
+}
+
 pub(super) async fn run_write_loop(
     session: Arc<Session>,
     mut queue: mpsc::Receiver<Out>,
     writer: FrameWriter,
     _guard: SessionCloseGuard,
 ) {
+    let _unpark = Unpark(session.clone());
     let mut local = Some(writer);
     loop {
         let next = tokio::select! {
+            biased;
             () = session.die.cancelled() => None,
             next = next_write(&mut queue, &mut local, &session.writer) => next,
         };
         let Some((out, mut writer)) = next else {
-            drop(local.or_else(|| lock(&session.writer).take()));
+            // Between frames, so the peer can be told the connection ends.
+            let idle = local.or_else(|| lock(&session.writer).take());
+            if let Some(mut writer) = idle {
+                let shutdown = writer.sink.shutdown();
+                let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, shutdown).await;
+            }
             return;
         };
         match out {
@@ -324,8 +348,9 @@ pub(super) async fn run_write_loop(
                 }
                 if continued && writer.framer.passes_through() {
                     let _table = lock(&session.streams);
-                    if !session.die.is_cancelled() {
-                        *lock(&session.writer) = Some(writer);
+                    match session.die.is_cancelled() {
+                        true => local = Some(writer),
+                        false => *lock(&session.writer) = Some(writer),
                     }
                 } else {
                     local = Some(writer);

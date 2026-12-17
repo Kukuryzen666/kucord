@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
+use super::owner::Half;
 use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
 #[cfg(feature = "server")]
 use super::writer::ControlEnd;
@@ -24,6 +25,22 @@ impl Closer {
     fn close(&self) {
         self.session.finish_local(self.sid, &self.flow);
     }
+
+    /// Ready once the stream's `SYN` is queued, which its first read or write does. `opened`
+    /// is the half's own note of that, so later calls take no lock.
+    fn poll_opened(
+        &self,
+        cx: &mut Context<'_>,
+        half: Half,
+        opened: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        if !*opened {
+            let queue = || self.session.sender();
+            ready!(self.flow.poll_open(cx, half, queue))?;
+            *opened = true;
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl Drop for Closer {
@@ -36,6 +53,7 @@ struct Inbox {
     chunks: mpsc::Receiver<Chunk>,
     pending: StreamBuffer,
     ended: bool,
+    opened: bool,
 }
 
 impl Inbox {
@@ -81,6 +99,13 @@ impl Inbox {
 
     /// Ready(true) when bytes are pending, Ready(false) at the end of the stream.
     fn poll_pending(&mut self, cx: &mut Context<'_>, closer: &Closer) -> Poll<io::Result<bool>> {
+        // A stream that ended instead of opening reports how it ended below.
+        if closer
+            .poll_opened(cx, Half::Read, &mut self.opened)
+            .is_pending()
+        {
+            return Poll::Pending;
+        }
         loop {
             if !self.pending.is_empty() {
                 return Poll::Ready(Ok(true));
@@ -113,6 +138,7 @@ impl Inbox {
 
 struct Outbox {
     wrote_since_read: bool,
+    opened: bool,
 }
 
 impl Outbox {
@@ -122,6 +148,7 @@ impl Outbox {
         closer: &Closer,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        ready!(closer.poll_opened(cx, Half::Write, &mut self.opened))?;
         if data.is_empty() {
             return Poll::Ready(if closer.flow.is_closed() {
                 Err(io::ErrorKind::BrokenPipe.into())
@@ -145,6 +172,7 @@ impl Outbox {
         closer: &Closer,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
+        ready!(closer.poll_opened(cx, Half::Write, &mut self.opened))?;
         ready!(closer.flow.poll_place(cx, || closer.session.sender()))?;
         let length = buffer.len();
         buffer
@@ -174,6 +202,7 @@ impl Outbox {
                     Out::Payload(Payload::OwnedFrame {
                         frame: buffer.take_owned(),
                         kind,
+                        writer: None,
                     })
                 });
                 if let Err(err) = sent {
@@ -241,12 +270,21 @@ impl AnyTlsStream {
                 chunks,
                 pending: StreamBuffer::default(),
                 ended: false,
+                opened: true,
             },
             outbox: Outbox {
                 wrote_since_read: false,
+                opened: true,
             },
             closer: Arc::new(Closer { sid, session, flow }),
         }
+    }
+
+    /// A client stream, over a flow whose `SYN` is still to be queued.
+    pub(super) fn opening(mut self) -> Self {
+        self.inbox.opened = false;
+        self.outbox.opened = false;
+        self
     }
 }
 
