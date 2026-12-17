@@ -51,6 +51,8 @@ pub(crate) struct HelloParams<'a> {
     pub alpn: HelloAlpn<'a>,
     pub random: &'a [u8; 32],
     pub x25519_public: &'a [u8; 32],
+    /// The X25519 half of the hybrid share; `None` repeats `x25519_public`.
+    pub hybrid_x25519_public: Option<&'a [u8; 32]>,
     pub mlkem_encapsulation_key: Option<&'a [u8]>,
 }
 
@@ -203,14 +205,15 @@ fn encode_key_share(
                 put_u16(&mut shares, 1);
                 shares.push(0);
             }
-            KeyShareKind::X25519MlKem768 => {
+            KeyShareKind::X25519MlKem768 | KeyShareKind::X25519MlKem768OwnKey => {
                 let Some(encapsulation) = hybrid else {
                     continue;
                 };
                 put_u16(&mut shares, GROUP_X25519_MLKEM768);
                 put_len16(&mut shares, encapsulation.len() + 32)?;
                 shares.extend_from_slice(encapsulation);
-                shares.extend_from_slice(params.x25519_public);
+                shares
+                    .extend_from_slice(params.hybrid_x25519_public.unwrap_or(params.x25519_public));
             }
             KeyShareKind::X25519 => {
                 put_u16(&mut shares, GROUP_X25519);
@@ -497,6 +500,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -508,6 +512,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -519,6 +524,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&custom_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -530,6 +536,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&h2_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -541,6 +548,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&h1_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -552,6 +560,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -563,6 +572,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -574,6 +584,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -585,6 +596,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -596,6 +608,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -607,6 +620,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -618,6 +632,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(&[]),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
             ),
@@ -629,6 +644,7 @@ mod tests {
                     alpn: HelloAlpn::Jls(&jls_alpn),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: Some(&ek),
                 },
             ),
@@ -738,6 +754,7 @@ mod tests {
                     alpn: HelloAlpn::Standard(bad),
                     random: &random,
                     x25519_public: &x25519,
+                    hybrid_x25519_public: None,
                     mlkem_encapsulation_key: None,
                 },
                 &mut rng,

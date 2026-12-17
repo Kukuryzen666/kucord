@@ -742,6 +742,14 @@ fn shadowtls_layer_cases(certs: &Certs) -> Vec<Case> {
     let vmess = vmess_case("vmess-shadowtls-v2", client, Udp::OneDestination, 0, &extra);
     all.push(with_decoy(vmess, decoy));
 
+    for fingerprint in ["firefox", "safari"] {
+        let name = format!("vmess-shadowtls-v3-{fingerprint}");
+        let (extra, client, decoy) = shadowtls_layer(&name, 3, certs);
+        let client = merge(client, json!({"client-fingerprint": fingerprint}));
+        let vmess = vmess_case(&name, client, Udp::OneDestination, 0, &extra);
+        all.push(with_decoy(vmess, decoy));
+    }
+
     let (extra, client, decoy) = shadowtls_layer("vless-ws-shadowtls-v3", 3, certs);
     let client = merge(client, json!({"network": "ws", "ws-opts": {"path": "/vl"}}));
     let listener = format!("    ws-path: /vl\n{extra}");

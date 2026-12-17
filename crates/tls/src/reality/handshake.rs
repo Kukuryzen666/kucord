@@ -282,30 +282,105 @@ fn decompress_certificate(spec: &FingerprintSpec, body: &[u8]) -> io::Result<Vec
     let algorithm = cursor.u16()?;
     let expected = cursor.u24()?;
     let compressed = cursor.vec24()?;
+    if !cursor.is_empty() {
+        return Err(refused("data after the compressed certificate"));
+    }
     if !spec.cert_compression.contains(&algorithm) || expected > MAX_DECOMPRESSED {
         return Err(refused("unsolicited certificate compression"));
     }
     let mut out = Vec::with_capacity(expected);
     let limit = u64::try_from(expected).unwrap_or(0) + 1;
     match algorithm {
-        1 => flate2::read::ZlibDecoder::new(compressed)
-            .take(limit)
-            .read_to_end(&mut out)?,
-        2 => brotli_decompressor::Decompressor::new(compressed, 4096)
-            .take(limit)
-            .read_to_end(&mut out)?,
+        1 => {
+            flate2::read::ZlibDecoder::new(compressed)
+                .take(limit)
+                .read_to_end(&mut out)?;
+        }
+        2 => {
+            brotli_decompressor::Decompressor::new(compressed, 4096)
+                .take(limit)
+                .read_to_end(&mut out)?;
+        }
+        3 => inflate_zstd(compressed, expected, &mut out)?,
         _ => return Err(refused("unknown certificate compression")),
-    };
+    }
     if out.len() != expected {
         return Err(refused("certificate length mismatch"));
     }
     Ok(out)
 }
 
+fn inflate_zstd(mut source: &[u8], expected: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    use ruzstd::decoding::FrameDecoder;
+    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+    let invalid = || refused("invalid zstd certificate");
+    let mut decoder = FrameDecoder::new();
+    decoder.set_max_window_size(MAX_DECOMPRESSED as u64 + 1);
+    while !source.is_empty() {
+        let descriptor = match source {
+            [0x28, 0xb5, 0x2f, 0xfd, descriptor, ..] => *descriptor,
+            _ => 0,
+        };
+        // ruzstd accepts the reserved bit and does not say whether a size was declared.
+        if descriptor & 0x08 != 0 {
+            return Err(invalid());
+        }
+        let declares_size = descriptor >> 6 != 0 || descriptor & 0x20 != 0;
+        match decoder.init(&mut source) {
+            Ok(()) => {}
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                length,
+                ..
+            })) => {
+                source = usize::try_from(length)
+                    .ok()
+                    .and_then(|length| source.get(length..))
+                    .ok_or_else(invalid)?;
+                continue;
+            }
+            Err(_) => return Err(invalid()),
+        }
+        read_zstd_frame(&mut decoder, &mut source, declares_size, expected, out)?;
+    }
+    Ok(())
+}
+
+fn read_zstd_frame(
+    decoder: &mut ruzstd::decoding::FrameDecoder,
+    source: &mut &[u8],
+    declares_size: bool,
+    expected: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    use ruzstd::decoding::BlockDecodingStrategy;
+    let invalid = || refused("invalid zstd certificate");
+    let start = out.len();
+    while !decoder.is_finished() {
+        decoder
+            .decode_blocks(&mut *source, BlockDecodingStrategy::UptoBlocks(1))
+            .map_err(|_| invalid())?;
+        if let Some(chunk) = decoder.collect() {
+            if chunk.len() > expected - out.len() {
+                return Err(refused("certificate length mismatch"));
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    if declares_size && decoder.content_size() != (out.len() - start) as u64 {
+        return Err(invalid());
+    }
+    if let Some(checksum) = decoder.get_checksum_from_data()
+        && decoder.get_calculated_checksum() != Some(checksum)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn browser_for(spec: &'static FingerprintSpec, tasks: &Option<Tasks>) -> spider::Browser {
     let user_agent = match spec.name {
-        "firefox" => "Firefox",
-        "safari" => "Safari",
+        "firefox" | "firefox120" => "Firefox",
+        "safari" | "safari16" => "Safari",
         "ios" => "iOS",
         "edge" => "Edge",
         "qq" => "QQBrowser",
@@ -950,6 +1025,162 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "jls: server selected an unoffered ALPN");
+    }
+
+    #[test]
+    fn a_zstd_certificate_is_read_only_where_offered_and_at_its_declared_length() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let certificate: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let message = |declared: usize| {
+            let compressed = compress_to_vec(certificate.as_slice(), CompressionLevel::Fastest);
+            let mut body = 3u16.to_be_bytes().to_vec();
+            put_u24(&mut body, declared);
+            put_u24(&mut body, compressed.len());
+            body.extend_from_slice(&compressed);
+            body
+        };
+        let firefox = ClientFingerprint::Firefox.spec().unwrap();
+        let read = decompress_certificate(firefox, &message(certificate.len())).unwrap();
+        assert_eq!(read, certificate);
+        assert!(decompress_certificate(firefox, &message(certificate.len() - 1)).is_err());
+        assert!(decompress_certificate(firefox, &message(certificate.len() + 1)).is_err());
+        let mut truncated = message(certificate.len());
+        truncated.truncate(truncated.len() - 8);
+        assert!(decompress_certificate(firefox, &truncated).is_err());
+        let safari = ClientFingerprint::Safari.spec().unwrap();
+        assert!(decompress_certificate(safari, &message(certificate.len())).is_err());
+    }
+
+    fn zstd_frame(bytes: &[u8]) -> Vec<u8> {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        compress_to_vec(bytes, CompressionLevel::Fastest)
+    }
+
+    fn read_zstd_certificate(
+        declared: usize,
+        compressed: &[u8],
+        after: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let mut body = 3u16.to_be_bytes().to_vec();
+        put_u24(&mut body, declared);
+        put_u24(&mut body, compressed.len());
+        body.extend_from_slice(compressed);
+        body.extend_from_slice(after);
+        decompress_certificate(ClientFingerprint::Firefox.spec().unwrap(), &body)
+    }
+
+    #[test]
+    fn a_zstd_certificate_split_over_two_frames_is_whole() {
+        let compressed = [zstd_frame(b"first half, "), zstd_frame(b"second half")].concat();
+        let read = read_zstd_certificate(23, &compressed, &[]).unwrap();
+        assert_eq!(read, b"first half, second half");
+    }
+
+    #[test]
+    fn a_zstd_frame_past_the_declared_length_is_refused() {
+        let compressed = [zstd_frame(b"certificate"), zstd_frame(b"more")].concat();
+        assert!(read_zstd_certificate(11, &compressed, &[]).is_err());
+    }
+
+    #[test]
+    fn a_truncated_later_zstd_frame_is_refused() {
+        let mut compressed = [zstd_frame(b"certificate"), zstd_frame(b"")].concat();
+        assert_eq!(
+            read_zstd_certificate(11, &compressed, &[]).unwrap(),
+            b"certificate"
+        );
+        compressed.pop();
+        assert!(read_zstd_certificate(11, &compressed, &[]).is_err());
+    }
+
+    #[test]
+    fn data_after_the_zstd_frames_is_refused() {
+        let frame = zstd_frame(b"certificate");
+        let inside = [frame.as_slice(), &[0]].concat();
+        assert!(read_zstd_certificate(11, &inside, &[]).is_err());
+        assert!(read_zstd_certificate(11, &frame, &[0]).is_err());
+    }
+
+    fn raw_zstd_frame(header: &[u8], content: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd];
+        frame.extend_from_slice(header);
+        let last_raw_block = (u32::try_from(content.len()).unwrap() << 3) | 1;
+        frame.extend_from_slice(&last_raw_block.to_le_bytes()[..3]);
+        frame.extend_from_slice(content);
+        frame
+    }
+
+    fn skippable_zstd_frame(declared: u32, content: &[u8]) -> Vec<u8> {
+        let mut frame = 0x184d_2a50u32.to_le_bytes().to_vec();
+        frame.extend_from_slice(&declared.to_le_bytes());
+        frame.extend_from_slice(content);
+        frame
+    }
+
+    #[test]
+    fn a_zstd_frame_with_neither_size_nor_checksum_is_read() {
+        let frame = raw_zstd_frame(&[0x00, 0x00], b"certificate");
+        assert_eq!(
+            read_zstd_certificate(11, &frame, &[]).unwrap(),
+            b"certificate"
+        );
+    }
+
+    #[test]
+    fn a_zstd_frame_that_fails_its_checksum_is_refused() {
+        let good = zstd_frame(b"certificate");
+        assert_eq!(
+            read_zstd_certificate(11, &good, &[]).unwrap(),
+            b"certificate"
+        );
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 0xff;
+        assert!(read_zstd_certificate(11, &bad, &[]).is_err());
+        assert!(read_zstd_certificate(22, &[good, bad].concat(), &[]).is_err());
+    }
+
+    #[test]
+    fn a_zstd_frame_that_is_not_its_declared_size_is_refused() {
+        let good = raw_zstd_frame(&[0x20, 11], b"certificate");
+        assert_eq!(
+            read_zstd_certificate(11, &good, &[]).unwrap(),
+            b"certificate"
+        );
+        let bad = raw_zstd_frame(&[0x20, 12], b"certificate");
+        assert!(read_zstd_certificate(11, &bad, &[]).is_err());
+        assert!(read_zstd_certificate(22, &[good, bad].concat(), &[]).is_err());
+    }
+
+    #[test]
+    fn a_zstd_frame_with_the_reserved_bit_set_is_refused() {
+        let good = raw_zstd_frame(&[0x20, 11], b"certificate");
+        let bad = raw_zstd_frame(&[0x28, 11], b"certificate");
+        assert!(read_zstd_certificate(11, &bad, &[]).is_err());
+        assert!(read_zstd_certificate(22, &[good, bad].concat(), &[]).is_err());
+    }
+
+    #[test]
+    fn skippable_zstd_frames_are_skipped() {
+        let compressed = [
+            skippable_zstd_frame(4, b"lead"),
+            zstd_frame(b"first half, "),
+            skippable_zstd_frame(3, b"mid"),
+            zstd_frame(b"second half"),
+            skippable_zstd_frame(0, b""),
+        ]
+        .concat();
+        let read = read_zstd_certificate(23, &compressed, &[]).unwrap();
+        assert_eq!(read, b"first half, second half");
+    }
+
+    #[test]
+    fn a_truncated_skippable_zstd_frame_is_refused() {
+        let compressed = [
+            zstd_frame(b"certificate"),
+            skippable_zstd_frame(10, b"short"),
+        ]
+        .concat();
+        assert!(read_zstd_certificate(11, &compressed, &[]).is_err());
     }
 
     #[test]

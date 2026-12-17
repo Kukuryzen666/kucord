@@ -272,6 +272,7 @@ fn jls_native_hello_matches_the_go_capture() {
             alpn: crate::reality::HelloAlpn::Jls(&alpn),
             random: &[0; 32],
             x25519_public: &[0; 32],
+            hybrid_x25519_public: None,
             mlkem_encapsulation_key: Some(&[0; 1184]),
         },
     )

@@ -1556,6 +1556,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
+ "ruzstd",
  "tempfile",
  "thiserror 2.0.21",
  "time",

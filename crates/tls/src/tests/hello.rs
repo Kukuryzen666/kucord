@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, duplex};
 use super::support::Ca;
 use crate::TlsOptions;
 use crate::boring_backend::BoringConnector;
-use crate::fingerprints::{ClientFingerprint, GREASE};
+use crate::fingerprints::{ClientFingerprint, GREASE, KeyShareKind};
 use crate::policy::CertPolicy;
 use crate::reality::{HelloAlpn, HelloParams, build_client_hello};
 
@@ -182,6 +182,10 @@ pub fn reality_hello(fp: ClientFingerprint, mlkem: bool) -> Vec<u8> {
             alpn: HelloAlpn::Standard(&[]),
             random: &[7u8; 32],
             x25519_public: &[9u8; 32],
+            hybrid_x25519_public: spec
+                .key_shares
+                .contains(&KeyShareKind::X25519MlKem768OwnKey)
+                .then_some(&[8u8; 32]),
             mlkem_encapsulation_key: mlkem.then_some(ek.as_slice()),
         },
     )

@@ -22,6 +22,7 @@ fn browser_hello(fingerprint: ClientFingerprint, seed: u64) -> Vec<u8> {
         alpn: HelloAlpn::Standard(&[]),
         random: &random,
         x25519_public: &x25519,
+        hybrid_x25519_public: None,
         mlkem_encapsulation_key: None,
     };
     let spec = Tls13Fingerprint::new(fingerprint.spec().unwrap()).unwrap();

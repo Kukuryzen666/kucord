@@ -32,6 +32,7 @@ boring-sys = { workspace = true }
 tokio-boring = { workspace = true }
 brotli-decompressor = { workspace = true }
 flate2 = { workspace = true }
+ruzstd = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 aes-gcm = { workspace = true }

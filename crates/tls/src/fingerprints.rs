@@ -4,6 +4,8 @@ use std::str::FromStr;
 use crate::TlsError;
 use crate::tls13::wire::{TLS12, TLS13};
 
+mod pinned;
+
 pub const GREASE: u16 = 0x0a0a;
 pub const GROUP_X25519: u16 = 0x001d;
 pub const GROUP_P256: u16 = 0x0017;
@@ -97,8 +99,10 @@ impl ClientFingerprint {
         Some(match self {
             Self::Chrome => &CHROME,
             Self::Chrome120 => &CHROME_120,
-            Self::Firefox | Self::Firefox120 => &FIREFOX_120,
-            Self::Safari | Self::Safari16 => &SAFARI_16,
+            Self::Firefox => &FIREFOX,
+            Self::Firefox120 => &pinned::FIREFOX_120,
+            Self::Safari => &SAFARI,
+            Self::Safari16 => &pinned::SAFARI_16,
             Self::Ios => &IOS,
             Self::Android => &ANDROID,
             Self::Edge => &EDGE,
@@ -211,6 +215,8 @@ pub enum KeyShareKind {
     Grease,
     X25519,
     X25519MlKem768,
+    /// X25519MLKEM768 whose X25519 half is a key of its own, not the standalone share's.
+    X25519MlKem768OwnKey,
     P256,
 }
 
@@ -262,12 +268,14 @@ impl FingerprintSpec {
     pub fn offers_mlkem(&self) -> bool {
         self.groups.contains(&GROUP_X25519_MLKEM768)
             && self.extensions.contains(&Ext::KeyShare)
-            && self.key_shares.contains(&KeyShareKind::X25519MlKem768)
+            && (self.key_shares.contains(&KeyShareKind::X25519MlKem768)
+                || self.key_shares.contains(&KeyShareKind::X25519MlKem768OwnKey))
     }
 }
 
 const CERT_ZLIB: u16 = 1;
 const CERT_BROTLI: u16 = 2;
+const CERT_ZSTD: u16 = 3;
 
 const CHROME_CIPHERS: &[u16] = &[
     GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
@@ -465,7 +473,23 @@ pub static QQ: FingerprintSpec = FingerprintSpec {
     ech_grease: None,
 };
 
+const FIREFOX_CIPHERS: &[u16] = &[
+    0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013,
+    0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+];
+
+const FIREFOX_SIGALGS: &[u16] = &[
+    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+];
+
+const FIREFOX_DELEGATED_CREDENTIALS: &[u16] = &[0x0403, 0x0503, 0x0603, 0x0203];
+
 pub static FIREFOX: FingerprintSpec = FingerprintSpec {
+    name: "firefox",
+    grease: false,
+    permute_extensions: false,
+    tls13: true,
+    cipher_suites: FIREFOX_CIPHERS,
     extensions: &[
         Ext::ServerName,
         Ext::ExtendedMasterSecret,
@@ -497,46 +521,12 @@ pub static FIREFOX: FingerprintSpec = FingerprintSpec {
         KeyShareKind::X25519,
         KeyShareKind::P256,
     ],
-    cert_compression: &[CERT_ZLIB, CERT_BROTLI],
-    ..FIREFOX_120
-};
-
-pub static FIREFOX_120: FingerprintSpec = FingerprintSpec {
-    name: "firefox",
-    grease: false,
-    permute_extensions: false,
-    tls13: true,
-    cipher_suites: &[
-        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
-        0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
-    ],
-    extensions: &[
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups,
-        Ext::PointFormats,
-        Ext::SessionTicket,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::DelegatedCredentials,
-        Ext::KeyShare,
-        Ext::SupportedVersions,
-        Ext::SignatureAlgorithms,
-        Ext::PskModes,
-        Ext::RecordSizeLimit,
-        Ext::EchGrease,
-    ],
-    groups: &[GROUP_X25519, GROUP_P256, 0x0018, 0x0019, 0x0100, 0x0101],
-    key_shares: &[KeyShareKind::X25519, KeyShareKind::P256],
-    signature_algorithms: &[
-        0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
-    ],
-    delegated_credentials: &[0x0403, 0x0503, 0x0603, 0x0203],
+    signature_algorithms: FIREFOX_SIGALGS,
+    delegated_credentials: FIREFOX_DELEGATED_CREDENTIALS,
     versions: &[TLS13, TLS12],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &[],
-    cert_compression: &[],
+    cert_compression: &[CERT_ZLIB, CERT_BROTLI, CERT_ZSTD],
     record_size_limit: 0x4001,
     ech_grease: Some(EchGrease {
         aeads: &[0x0001, 0x0003],
@@ -553,6 +543,10 @@ const APPLE_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018, 0x0019]
 const APPLE_VERSIONS: &[u16] = &[GREASE, TLS13, TLS12, 0x0302, 0x0301];
 
 pub static SAFARI: FingerprintSpec = FingerprintSpec {
+    name: "safari",
+    grease: true,
+    permute_extensions: false,
+    tls13: true,
     cipher_suites: &[
         GREASE, 0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
         0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
@@ -584,48 +578,14 @@ pub static SAFARI: FingerprintSpec = FingerprintSpec {
     ],
     key_shares: &[
         KeyShareKind::Grease,
-        KeyShareKind::X25519MlKem768,
+        KeyShareKind::X25519MlKem768OwnKey,
         KeyShareKind::X25519,
     ],
     signature_algorithms: &[
         0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
     ],
-    versions: &[GREASE, TLS13, TLS12],
-    ..SAFARI_16
-};
-
-pub static SAFARI_16: FingerprintSpec = FingerprintSpec {
-    name: "safari",
-    grease: true,
-    permute_extensions: false,
-    tls13: true,
-    cipher_suites: &[
-        GREASE, 0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
-        0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
-    ],
-    extensions: &[
-        Ext::Grease,
-        Ext::ServerName,
-        Ext::ExtendedMasterSecret,
-        Ext::RenegotiationInfo,
-        Ext::SupportedGroups,
-        Ext::PointFormats,
-        Ext::Alpn,
-        Ext::StatusRequest,
-        Ext::SignatureAlgorithms,
-        Ext::Sct,
-        Ext::KeyShare,
-        Ext::PskModes,
-        Ext::SupportedVersions,
-        Ext::CompressCertificate,
-        Ext::Grease,
-        Ext::Padding,
-    ],
-    groups: APPLE_GROUPS,
-    key_shares: &[KeyShareKind::Grease, KeyShareKind::X25519],
-    signature_algorithms: APPLE_SIGALGS,
     delegated_credentials: &[],
-    versions: APPLE_VERSIONS,
+    versions: &[GREASE, TLS13, TLS12],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &[],
     cert_compression: &[CERT_ZLIB],
@@ -802,7 +762,9 @@ mod tests {
                 let group = match share {
                     KeyShareKind::Grease => GREASE,
                     KeyShareKind::X25519 => GROUP_X25519,
-                    KeyShareKind::X25519MlKem768 => GROUP_X25519_MLKEM768,
+                    KeyShareKind::X25519MlKem768 | KeyShareKind::X25519MlKem768OwnKey => {
+                        GROUP_X25519_MLKEM768
+                    }
                     KeyShareKind::P256 => GROUP_P256,
                 };
                 assert!(spec.groups.contains(&group), "{} {group:04x}", spec.name);
