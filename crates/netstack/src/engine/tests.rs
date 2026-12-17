@@ -1,3 +1,5 @@
+mod checksum;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 

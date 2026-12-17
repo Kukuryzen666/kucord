@@ -1,8 +1,10 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::attach::Gather;
 use crate::tcp::{Egress, Reset, Tcb};
-use crate::wire::{FLAG_ACK, FLAG_RST, TcpHeader, TcpOptions, TcpSegment, emit_tcp};
+use crate::wire::{
+    DropReason, FLAG_ACK, FLAG_RST, TcpHeader, TcpOptions, TcpSegment, emit_tcp, tcp_checksum_ok,
+};
 
 use super::{Admit, TcpInput, TcpStack};
 
@@ -95,6 +97,31 @@ impl<'a> TcpArrival<'_, 'a> {
 }
 
 impl TcpStack {
+    /// Parses an arriving segment and looks up its local connection. The caller can route
+    /// an unbound segment before it obtains any transmit resources for this stack.
+    pub fn arrival<'s, 'a>(
+        &'s mut self,
+        src: IpAddr,
+        dst: IpAddr,
+        l4: &'a [u8],
+    ) -> Result<TcpArrival<'s, 'a>, DropReason> {
+        if !self.checksum_admits(src, dst, l4) {
+            return Err(DropReason::Checksum);
+        }
+        let (local, remote, seg, index) = self.lookup_tcp(src, dst, l4)?;
+        Ok(TcpArrival {
+            stack: self,
+            seg,
+            local,
+            remote,
+            index,
+        })
+    }
+
+    pub(super) fn checksum_admits(&self, src: IpAddr, dst: IpAddr, l4: &[u8]) -> bool {
+        !self.config.verify_tcp_checksum || tcp_checksum_ok(src, dst, l4)
+    }
+
     /// A reply draws on the budget `poll` refills each pass; a connection's ABORT does not.
     pub(super) fn send_reset(
         &mut self,

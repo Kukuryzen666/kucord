@@ -346,6 +346,7 @@ impl Stack {
                 mtu: config.mtu,
                 ..TcpConfig::default()
             },
+            verify_tcp_checksum: true,
             ..concord_netstack::StackConfig::default()
         });
         let gso_pool = Arc::new(Mutex::new(Vec::new()));

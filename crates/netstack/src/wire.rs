@@ -594,8 +594,8 @@ impl TcpSegment<'_> {
     }
 }
 
-/// Parses a TCP header without checking its checksum; the device on the other side of a TUN
-/// is the local kernel, which computed it.
+/// Parses a TCP header without checking its checksum; whether a stack checks it is
+/// [`crate::StackConfig::verify_tcp_checksum`].
 pub fn parse_tcp<'a>(l4: &'a [u8]) -> Result<TcpSegment<'a>, DropReason> {
     let offset = usize::from(l4.get(12).ok_or(DropReason::Malformed)? >> 4) * 4;
     if offset < TCP_HEADER || offset > l4.len() {

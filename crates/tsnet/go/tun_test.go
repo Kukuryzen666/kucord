@@ -229,6 +229,43 @@ func TestPushSplitsIPv4AndIPv6TCPGSO(t *testing.T) {
 	}
 }
 
+// Concord hands a GSO frame over with only the pseudo-header sum in its checksum field, and its
+// stack verifies the checksum of what comes back in, self-addressed packets included.
+func TestFillBatchCompletesTheTCPChecksumOfEverySegment(t *testing.T) {
+	const mss = 1200
+	for _, size := range []int{1, mss - 1, mss, mss + 1, 2*mss + 501} {
+		payload := make([]byte, size)
+		for i := range payload {
+			payload[i] = byte(i%251 + 1)
+		}
+		for _, tc := range []struct {
+			name              string
+			pkt               []byte
+			l3, addr, addrLen int
+		}{
+			{"ipv4", buildTCPv4(5000, 0x18, payload), 20, 12, 4},
+			{"ipv6", buildTCPv6(9000, 0x18, payload), 40, 8, 16},
+		} {
+			pseudo := func(pkt []byte) uint16 {
+				src, dst := pkt[tc.addr:tc.addr+tc.addrLen], pkt[tc.addr+tc.addrLen:tc.addr+2*tc.addrLen]
+				return tun.PseudoHeaderChecksum(6, src, dst, uint16(len(pkt)-tc.l3))
+			}
+			binary.BigEndian.PutUint16(tc.pkt[tc.l3+16:], pseudo(tc.pkt))
+			slab, entries := make([]byte, 1<<16), make([]tun.ReadPacket, 8)
+			taken, out := newTun(func() {}).fillBatch([][]byte{tc.pkt}, []uint16{mss}, slab, entries)
+			if want := (size + mss - 1) / mss; taken != 1 || out != want {
+				t.Fatalf("%s, %d bytes: fillBatch = (%d, %d), want (1, %d)", tc.name, size, taken, out, want)
+			}
+			for i, entry := range entries[:out] {
+				seg := slab[entry.Offset : entry.Offset+entry.Size]
+				if tun.Checksum(seg[tc.l3:], pseudo(seg)) != 0xffff {
+					t.Errorf("%s, %d bytes: segment %d has a bad TCP checksum", tc.name, size, i)
+				}
+			}
+		}
+	}
+}
+
 func TestPushGSOPartialBatchBackpressure(t *testing.T) {
 	var calls atomic.Int32
 	pt := newTun(func() { calls.Add(1) })

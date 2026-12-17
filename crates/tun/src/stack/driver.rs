@@ -268,6 +268,7 @@ impl<D: Device> Driver<D> {
             },
             max_connections: options.max_tcp_flows,
             pool_limit,
+            ..StackConfig::default()
         })
         .with_socket_owner(dev.socket_owner());
         if let QueueRole::Multi { index, queues } = &queue {
@@ -735,6 +736,45 @@ mod owner_tests {
         driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
         tracker.wait().await;
         assert!(driver.pool.pop_filled().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_tcp_segment_from_the_device_is_taken_without_verifying_its_checksum() {
+        use concord_netstack::wire::{FLAG_SYN, TcpHeader, emit_tcp, tcp_checksum_ok};
+
+        let mut driver = Driver::new(
+            StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            Silent,
+            Arc::new(Idle),
+            QueueRole::Single,
+        );
+        let header = TcpHeader {
+            src: "10.0.0.2:5000".parse().unwrap(),
+            dst: "192.0.2.1:443".parse().unwrap(),
+            seq: 1000,
+            ack: 0,
+            flags: FLAG_SYN,
+            window: 4096,
+        };
+        let mut packet = [0; 128];
+        let len = emit_tcp(
+            &mut packet,
+            &header,
+            &Default::default(),
+            0,
+            L4Checksum::Full,
+            |_| Some(()),
+        )
+        .unwrap();
+        packet[20 + 16] ^= 1;
+        assert!(!tcp_checksum_ok(
+            header.src.ip(),
+            header.dst.ip(),
+            &packet[20..len]
+        ));
+
+        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        assert_eq!(driver.tcp.len(), 1);
     }
 
     #[tokio::test]

@@ -76,6 +76,8 @@ pub struct StackConfig {
     pub tcp: TcpConfig,
     pub max_connections: usize,
     pub pool_limit: usize,
+    /// For packets a remote peer built. A TUN's come from the local kernel.
+    pub verify_tcp_checksum: bool,
 }
 
 impl Default for StackConfig {
@@ -84,6 +86,7 @@ impl Default for StackConfig {
             tcp: TcpConfig::default(),
             max_connections: MAX_CONNECTIONS,
             pool_limit: POOL_LIMIT,
+            verify_tcp_checksum: false,
         }
     }
 }
@@ -459,24 +462,6 @@ impl TcpStack {
         let local = SocketAddr::new(dst, seg.dst_port);
         let index = self.by_addr.get(&(local, remote)).copied();
         Ok((local, remote, seg, index))
-    }
-
-    /// Parses an arriving segment and looks up its local connection. The caller can route
-    /// an unbound segment before it obtains any transmit resources for this stack.
-    pub fn arrival<'s, 'a>(
-        &'s mut self,
-        src: IpAddr,
-        dst: IpAddr,
-        l4: &'a [u8],
-    ) -> Result<TcpArrival<'s, 'a>, DropReason> {
-        let (local, remote, seg, index) = self.lookup_tcp(src, dst, l4)?;
-        Ok(TcpArrival {
-            stack: self,
-            seg,
-            local,
-            remote,
-            index,
-        })
     }
 
     fn segment<'a>(

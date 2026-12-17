@@ -14,6 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 
+mod checksum;
+
 const ADDR: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 const ADDR6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2);
 const PEER6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);

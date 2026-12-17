@@ -288,6 +288,16 @@ Concord already takes these from the references; keep them unless the reference 
   `a_timestamp_is_taken_from_a_segment_without_an_ack`, `data_right_behind_a_syn_ack_gives_its_timestamp` and
   `a_new_syn_leaves_the_old_connection_to_finish_writing_its_socket` hold it.
 
+- [language-neutral] **TCP checksum of arriving segments** is verified where sing-tun `611d83b7`'s Go stack verifies
+  it, on packets a tunnel hands over and not on a TUN's: it turns validation on for a `MemoryTun`
+  (`stack_go.go:75-77`) and drops a segment that fails it before demultiplexing (`stack_go_engine.go:700`,
+  `:751-783`). The user-space stack WireGuard, OpenVPN, MASQUE, EasyTier and Tailscale run sets
+  `netstack::StackConfig::verify_tcp_checksum`, which drops such a segment before it opens, resets or feeds a
+  connection, the inline receive path included; the TUN driver leaves it off.
+  `a_tunnel_stack_drops_a_segment_with_a_bad_checksum`, `a_direct_receive_stack_drops_a_segment_with_a_bad_checksum`,
+  `a_reassembled_segment_is_checked_against_its_checksum`, `a_segment_with_a_bad_checksum_is_not_written_inline` and
+  `a_tcp_segment_from_the_device_is_taken_without_verifying_its_checksum` hold it.
+
 - [language-neutral] **Tunnel stack ICMP errors** follow sing-tun `611d83b7`'s Go stack, which hands an ICMP error to
   the connection whose segment it quotes (`stack_go_engine.go:791-793`); the user-space stack WireGuard, OpenVPN,
   MASQUE and Tailscale run does the same for errors addressed to it (`crates/netstack/src/engine.rs`
