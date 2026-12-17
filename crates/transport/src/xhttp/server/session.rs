@@ -75,30 +75,32 @@ impl Sessions {
         Some(session)
     }
 
+    /// Makes room for `bytes` more, for `target` or for a new session, by evicting the oldest
+    /// sessions. When evicting every session older than `target` would not be enough, `target`
+    /// alone goes.
     fn make_room(
         &mut self,
         evicted: &mut Vec<Arc<HttpSession>>,
-        existing: Option<(u64, usize)>,
+        target: Option<u64>,
         bytes: usize,
     ) -> bool {
-        let (target, own) = existing.map_or((None, 0), |(id, bytes)| (Some(id), bytes));
-        if let Some(remaining) = self.max_pre_auth_bytes.checked_sub(bytes)
-            && own <= remaining
-        {
-            loop {
-                if self.pre_auth_bytes <= remaining {
-                    return true;
+        if let Some(remaining) = self.max_pre_auth_bytes.checked_sub(bytes) {
+            if self.pre_auth_bytes <= remaining {
+                return true;
+            }
+            let kept: usize = target.map_or(0, |id| {
+                self.pre_auth
+                    .range(id..)
+                    .map(|(_, entry)| entry.bytes)
+                    .sum()
+            });
+            if kept <= remaining {
+                while self.pre_auth_bytes > remaining
+                    && let Some((&oldest, _)) = self.pre_auth.first_key_value()
+                {
+                    evicted.extend(self.evict(oldest));
                 }
-                let Some(victim) = self
-                    .pre_auth
-                    .first_key_value()
-                    .map(|(&oldest, _)| oldest)
-                    .filter(|&oldest| target.is_none_or(|id| oldest < id))
-                    .and_then(|oldest| self.evict(oldest))
-                else {
-                    break;
-                };
-                evicted.push(victim);
+                return true;
             }
         }
         evicted.extend(target.and_then(|id| self.evict(id)));
@@ -111,9 +113,8 @@ impl Sessions {
         id: u64,
         bytes: usize,
     ) -> Option<()> {
-        let own = self.pre_auth.get(&id)?.bytes;
-        self.make_room(evicted, Some((id, own)), bytes)
-            .then_some(())?;
+        self.pre_auth.get(&id)?;
+        self.make_room(evicted, Some(id), bytes).then_some(())?;
         let entry = self.pre_auth.get_mut(&id)?;
         entry.set_charge(&mut self.pre_auth_bytes, entry.bytes + bytes);
         Some(())
@@ -424,6 +425,30 @@ mod tests {
     use super::super::XhttpServer;
     use super::*;
     use concord_common::xhttp::XhttpServerOptions;
+
+    #[test]
+    fn an_upload_that_no_eviction_can_admit_takes_only_its_own_session() {
+        let unit = PRE_AUTH_SESSION_OVERHEAD + 1;
+        let mut sessions = Sessions {
+            max_packets: 30,
+            max_pre_auth_bytes: 4 * unit,
+            ..Sessions::default()
+        };
+        let mut evicted = Vec::new();
+        let older = sessions.insert(&mut evicted, b"a".as_slice().into(), 0, |_| None);
+        let target = sessions.insert(&mut evicted, b"b".as_slice().into(), 0, |_| None);
+        let newer = sessions.insert(&mut evicted, b"c".as_slice().into(), unit, |_| None);
+        let (older, target, newer) = (older.unwrap(), target.unwrap(), newer.unwrap());
+        assert_eq!((evicted.len(), sessions.pre_auth_bytes), (0, 4 * unit));
+
+        let admitted = sessions.charge_entry(&mut evicted, target.seq_id, 2 * unit);
+
+        assert!(admitted.is_none());
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(evicted.first().unwrap(), &target));
+        assert!(sessions.contains(&older) && sessions.contains(&newer));
+        assert_eq!(sessions.pre_auth_bytes, 3 * unit);
+    }
 
     #[test]
     fn listener_defaults_reach_the_session_store() {
