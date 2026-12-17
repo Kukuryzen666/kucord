@@ -181,7 +181,7 @@ impl XhttpClient {
         }
     }
 
-    pub fn close(&self) {
+    pub fn reset_sessions(&self) {
         if let Some(manager) = &self.up.manager {
             manager.close();
         }

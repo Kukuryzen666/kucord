@@ -106,7 +106,7 @@ async fn xhttp_h3_abandoned_upload_resets_but_shutdown_finishes() {
                 .unwrap()
                 .unwrap();
             assert_eq!(result, if finish { None } else { Some(0x10c) }, "{mode}");
-            client.close();
+            client.reset_sessions();
             serve.abort();
             peer.abort();
         }
@@ -158,7 +158,7 @@ async fn xhttp_h3_goaway_retries_without_exposing_a_failed_dial() {
     .await
     .unwrap();
     assert!(lock(&old).as_ref().unwrap().close_reason().is_none());
-    client.close();
+    client.reset_sessions();
     serve.abort();
     peer.abort();
 }
@@ -190,7 +190,7 @@ async fn xhttp_h3_closed_driver_releases_guard_without_another_request() {
     .await
     .unwrap();
     drop(stream);
-    client.close();
+    client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
 }
@@ -216,7 +216,7 @@ async fn xhttp_h3_peer_reset_preserves_connection_reset_kind() {
     assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     release_tx.send(()).unwrap();
     drop(stream);
-    client.close();
+    client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
 }
@@ -246,7 +246,7 @@ async fn xhttp_h3_truncated_data_is_an_error_without_a_panic() {
     assert!(err.to_string().contains("H3_FRAME_ERROR"), "{err}");
     let _ = release_tx.send(());
     drop(stream);
-    client.close();
+    client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
 }

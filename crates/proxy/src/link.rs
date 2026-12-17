@@ -690,6 +690,9 @@ fn xhttp_layer(
 }
 
 #[cfg(test)]
+mod reset_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::sync::{Arc, OnceLock};

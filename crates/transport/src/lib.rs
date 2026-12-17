@@ -208,6 +208,24 @@ impl TransportStack {
         self.layers.is_empty()
     }
 
+    pub fn reset_sessions(&self) {
+        for layer in &self.layers {
+            match layer {
+                Layer::Grpc(client) => client.reset_sessions(),
+                Layer::Xhttp(client) => client.reset_sessions(),
+                Layer::Ws(_)
+                | Layer::H2(_)
+                | Layer::Http(_)
+                | Layer::SimpleObfs(_)
+                | Layer::V2rayPlugin(_)
+                | Layer::GostPlugin(_)
+                | Layer::Smux
+                | Layer::Tls(_)
+                | Layer::ShadowTls(_) => {}
+            }
+        }
+    }
+
     pub fn owns_dial(&self) -> bool {
         matches!(self.layers.first(), Some(Layer::Grpc(_) | Layer::Xhttp(_)))
     }

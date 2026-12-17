@@ -67,6 +67,13 @@ impl GunClient {
         })
     }
 
+    pub(crate) fn reset_sessions(&self) {
+        let pooled = std::mem::take(&mut *lock(&self.pool));
+        for slot in pooled {
+            slot.close();
+        }
+    }
+
     fn default_pool(&self) -> bool {
         self.opts.max_connections == 0 && self.opts.min_streams == 0 && self.opts.max_streams == 0
     }
