@@ -206,22 +206,55 @@ fn refusal(status: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes()
 }
 
+/// A pooled HTTP/1 sender whose server reads a request and closes without answering.
+async fn closing_h1() -> http1::SendRequest<Body> {
+    use tokio::io::AsyncReadExt;
+
+    let (socket, mut peer) = tokio::io::duplex(1024);
+    let (sender, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+    tokio::spawn(connection);
+    tokio::spawn(async move {
+        let _ = peer.read(&mut [0; 256]).await;
+    });
+    sender
+}
+
 #[tokio::test]
-async fn a_failing_pooled_connection_is_sent_again_only_once() {
+async fn an_error_status_from_a_pooled_connection_is_not_sent_again() {
+    let query = build_query("refused.test", RecordType::A).unwrap();
+    let ip = Ipv4Addr::new(10, 0, 55, 4);
     let client = client_with_pool(
         vec![
-            answering_h1(refusal("502 Bad Gateway")).await,
+            answering_h1(response(&query, ip)).await,
             answering_h1(refusal("500 Internal Server Error")).await,
         ],
         None,
     );
-    let query = build_query("refused.test", RecordType::A).unwrap();
     let err = client
         .exchange(&query, Cx::new(Initiator::App))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("got 502"), "{err}");
-    assert!(lock(&client.pool).h1.is_empty());
+    assert!(err.to_string().contains("got 500"), "{err}");
+    assert_eq!(lock(&client.pool).h1.len(), 1);
+}
+
+#[tokio::test]
+async fn a_query_left_unanswered_by_a_pooled_connection_is_sent_again_only_once() {
+    let query = build_query("closed.test", RecordType::A).unwrap();
+    let ip = Ipv4Addr::new(10, 0, 55, 5);
+    let client = client_with_pool(
+        vec![
+            answering_h1(response(&query, ip)).await,
+            closing_h1().await,
+            closing_h1().await,
+        ],
+        None,
+    );
+    client
+        .exchange(&query, Cx::new(Initiator::App))
+        .await
+        .unwrap_err();
+    assert_eq!(lock(&client.pool).h1.len(), 1);
 }
 
 #[tokio::test]
@@ -236,12 +269,105 @@ async fn a_connection_that_answers_another_query_is_not_pooled() {
         ],
         None,
     );
-    let reply = client
+    client
         .exchange(&query, Cx::new(Initiator::App))
         .await
-        .unwrap();
-    assert_eq!(answer_ips(&reply), [IpAddr::V4(ip)]);
+        .unwrap_err();
     assert_eq!(lock(&client.pool).h1.len(), 1);
+}
+
+/// A pooled HTTP/2 sender whose server gives every request `status` and `body` once `before`
+/// has run.
+async fn answering_h2<F>(status: StatusCode, body: Vec<u8>, before: F) -> H2Sender
+where
+    F: Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+{
+    let (socket, peer) = tokio::io::duplex(4096);
+    let (sender, connection) = http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        .handshake::<_, Body>(TokioIo::new(socket))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let body = Bytes::from(body);
+    tokio::spawn(async move {
+        let service = hyper::service::service_fn(move |_req| {
+            let ready = before();
+            let body = body.clone();
+            async move {
+                ready.await;
+                let mut response = http::Response::new(Full::new(body));
+                *response.status_mut() = status;
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(peer), service)
+            .await;
+    });
+    Arc::new(sender)
+}
+
+/// The error of a query whose pooled HTTP/2 sender answers it with `status` and `body`,
+/// while another that would answer it has taken the pool's place.
+async fn h2_answer_with_a_spare_waiting(
+    query: &Message,
+    status: StatusCode,
+    body: Vec<u8>,
+) -> String {
+    let (seen, asked) = oneshot::channel();
+    let seen = Arc::new(Mutex::new(Some(seen)));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = release.clone();
+    let first = answering_h2(status, body, move || {
+        if let Some(seen) = lock(&seen).take() {
+            let _ = seen.send(());
+        }
+        let held = held.clone();
+        Box::pin(async move { held.notified().await })
+    })
+    .await;
+    let used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = used.clone();
+    let mut good = answer_with(Ipv4Addr::new(10, 0, 55, 6))(query).unwrap();
+    good.metadata.id = 0;
+    let spare = answering_h2(StatusCode::OK, encode(&good).unwrap(), move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(()))
+    })
+    .await;
+
+    let client = client_with_pool(Vec::new(), Some(first));
+    let exchange = client.exchange(query, Cx::new(Initiator::App));
+    let answer = async {
+        asked.await.unwrap();
+        lock(&client.pool).h2 = Some(spare.clone());
+        release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(DNS_TIMEOUT, async { tokio::join!(exchange, answer) })
+        .await
+        .unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(Arc::ptr_eq(lock(&client.pool).h2.as_ref().unwrap(), &spare));
+    err.to_string()
+}
+
+#[tokio::test]
+async fn an_error_status_from_a_pooled_h2_connection_is_not_sent_again() {
+    let query = build_query("refused.test", RecordType::A).unwrap();
+    let err =
+        h2_answer_with_a_spare_waiting(&query, StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).await;
+    assert!(err.contains("got 500"), "{err}");
+}
+
+#[tokio::test]
+async fn an_answer_to_another_query_from_a_pooled_h2_connection_is_not_sent_again() {
+    let query = build_query("asked.test", RecordType::A).unwrap();
+    let other = build_query("other.test", RecordType::A).unwrap();
+    let mut reply = answer_with(Ipv4Addr::new(10, 0, 55, 7))(&other).unwrap();
+    reply.metadata.id = 0;
+    let err = h2_answer_with_a_spare_waiting(&query, StatusCode::OK, encode(&reply).unwrap()).await;
+    assert!(err.contains("does not match its query"), "{err}");
 }
 
 #[tokio::test]
@@ -276,12 +402,9 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
                         if let Some(rx) = rx {
                             let _ = rx.await;
                         }
-                        Ok::<_, std::convert::Infallible>(
-                            http::Response::builder()
-                                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap(),
-                        )
+                        Err::<http::Response<Full<Bytes>>, _>(io::Error::other(
+                            "the stream is reset unanswered",
+                        ))
                     }
                 }),
             )
@@ -361,7 +484,7 @@ async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_sender
     );
 
     // 2. Drain idle H1 so the next exchange runs over H2 #1, wait until H2 #1's server receives
-    // the request, replace the cached slot with H2 #2, then fail H2 #1 via HTTP 500.
+    // the request, replace the cached slot with H2 #2, then have H2 #1 reset the stream.
     // The exchange must leave H2 #2 intact and retry on it.
     lock(&client.pool).h1.clear();
     let late_h2_task = tokio::spawn({

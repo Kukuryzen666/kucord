@@ -104,11 +104,33 @@ impl SenderPool {
         self.h2.take_if(|sender| sender.is_closed());
         &mut self.h2
     }
+
+    /// One `&mut self` step: a checkout between the bump and the clearing would pair a new
+    /// ticket with an old sender.
+    fn reset(&mut self) {
+        self.resets.bump();
+        self.h2.take();
+        self.h1.clear();
+    }
 }
 
 enum Sender {
     H2(H2Sender),
     H1(http1::SendRequest<Body>),
+}
+
+enum Failure {
+    /// No response began, as on a connection that died since its last use.
+    Unanswered(io::Error),
+    Final(io::Error),
+}
+
+impl Failure {
+    fn into_error(self) -> io::Error {
+        match self {
+            Failure::Unanswered(err) | Failure::Final(err) => err,
+        }
+    }
 }
 
 impl DohClient {
@@ -214,17 +236,17 @@ impl DohClient {
         ticket: Ticket,
         query: &Message,
         bytes: &[u8],
-    ) -> io::Result<Message> {
+    ) -> Result<Message, Failure> {
         match sender {
             Sender::H2(sender) => {
                 let answer = async {
-                    let request = self.target.request(bytes, true)?;
+                    let request = self.target.request(bytes, true).map_err(Failure::Final)?;
                     let response = (*sender)
                         .clone()
                         .send_request(request)
                         .await
-                        .map_err(io::Error::other)?;
-                    self.read(response, query).await
+                        .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
+                    self.read(response, query).await.map_err(Failure::Final)
                 }
                 .await;
                 if answer.is_err() {
@@ -235,11 +257,12 @@ impl DohClient {
                 answer
             }
             Sender::H1(mut sender) => {
+                let request = self.target.request(bytes, false).map_err(Failure::Final)?;
                 let response = sender
-                    .send_request(self.target.request(bytes, false)?)
+                    .send_request(request)
                     .await
-                    .map_err(io::Error::other)?;
-                let answer = self.read(response, query).await?;
+                    .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
+                let answer = self.read(response, query).await.map_err(Failure::Final)?;
                 let mut pool = lock(&self.pool);
                 if !sender.is_closed() && pool.h1.len() < MAX_IDLE && pool.resets.none_since(ticket)
                 {
@@ -281,12 +304,15 @@ impl Client for DohClient {
         let bytes = encode(&query)?;
         let mut resp = by_deadline(cx, async {
             let mut found = self.pooled().await;
-            // A pooled connection may have died since its last use: that failure, and no
-            // other, is sent once more.
+            // A pooled connection may have died since its last use, so a query it leaves
+            // unanswered is sent once more. A response that began is the server's answer.
             if let Ok((sender, ticket)) = found {
                 match self.attempt(sender, ticket, &query, &bytes).await {
                     Ok(resp) => return Ok(resp),
-                    Err(err) => tracing::debug!("re-creating the DoH connection after {err}"),
+                    Err(Failure::Final(err)) => return Err(err),
+                    Err(Failure::Unanswered(err)) => {
+                        tracing::debug!("re-creating the DoH connection after {err}");
+                    }
                 }
                 found = self.pooled().await;
             }
@@ -294,7 +320,9 @@ impl Client for DohClient {
                 Ok(pooled) => pooled,
                 Err((resets, ticket)) => (self.dial_into_pool(resets, ticket, cx).await?, ticket),
             };
-            self.attempt(sender, ticket, &query, &bytes).await
+            self.attempt(sender, ticket, &query, &bytes)
+                .await
+                .map_err(Failure::into_error)
         })
         .await?;
         resp.metadata.id = original;
@@ -306,10 +334,7 @@ impl Client for DohClient {
     }
 
     fn reset(&self) {
-        let mut pool = lock(&self.pool);
-        pool.resets.bump();
-        pool.h2.take();
-        pool.h1.clear();
+        lock(&self.pool).reset();
     }
 }
 
