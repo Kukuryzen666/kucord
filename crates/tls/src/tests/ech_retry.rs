@@ -59,8 +59,18 @@ async fn server(ca: &Ca) -> Server {
 }
 
 async fn server_holding(ca: &Ca, config: &[u8], key: &[u8]) -> Server {
-    let inner: SslContext = context(&ca.leaf(&[INNER_NAME])).build().into_context();
-    let mut outer = context(&ca.leaf(&[PUBLIC_NAME]));
+    server_presenting(
+        &ca.leaf(&[PUBLIC_NAME]),
+        &ca.leaf(&[INNER_NAME]),
+        config,
+        key,
+    )
+    .await
+}
+
+async fn server_presenting(outer: &Leaf, inner: &Leaf, config: &[u8], key: &[u8]) -> Server {
+    let inner: SslContext = context(inner).build().into_context();
+    let mut outer = context(outer);
     let mut keys = SslEchKeys::builder().unwrap();
     keys.add_key(true, config, HpkeKey::dhkem_p256_sha256(key).unwrap())
         .unwrap();
@@ -253,6 +263,131 @@ async fn rustls_takes_no_retry_list_from_a_server_skip_cert_verify_let_through()
         "no ECH retry dial"
     );
     assert_eq!(server.ech_accepted.load(Ordering::SeqCst), 0);
+}
+
+/// Each connect must end on the outer certificate: one dial, and a list that was kept would
+/// show as a handshake the server opened with ECH on the second connect.
+async fn takes_no_retry_list(ca: &Ca, outer: &Leaf, options: TlsOptions) {
+    let server = server_presenting(outer, &ca.leaf(&[INNER_NAME]), SERVED_CONFIG, SERVED_KEY).await;
+    let options = TlsOptions {
+        server_name: Some(INNER_NAME.into()),
+        client_fingerprint: Some(ClientFingerprint::Chrome),
+        ech_config_list: Some(STALE_LIST.to_vec()),
+        ..options
+    };
+    let connector = TlsConnector::new(options, ca.trust()).unwrap();
+
+    for attempt in ["first", "second"] {
+        let dials = AtomicUsize::new(0);
+        let dial = || {
+            dials.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Box::new(tcp_connect(server.addr).await) as BoxStream) }
+        };
+        let result = timeout(
+            Duration::from_secs(10),
+            connector.connect_whole_dialing(dial, INNER_NAME),
+        )
+        .await
+        .expect("connect timed out");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "dials of the {attempt} connect"
+        );
+        let err = result.map(drop).unwrap_err();
+        assert!(
+            err.to_string().contains("certificate verify failed"),
+            "{attempt} connect: {err}"
+        );
+    }
+    assert_eq!(server.ech_accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boringssl_takes_no_retry_list_from_a_server_skip_cert_verify_would_pass() {
+    let ca = Ca::new();
+    let options = TlsOptions {
+        skip_cert_verify: true,
+        ..TlsOptions::default()
+    };
+    takes_no_retry_list(&ca, &Ca::new().leaf(&[PUBLIC_NAME]), options).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boringssl_takes_no_retry_list_from_a_server_name_cert_verify_would_pass() {
+    let ca = Ca::new();
+    let options = TlsOptions {
+        name_cert_verify: Some("other.test".into()),
+        ..TlsOptions::default()
+    };
+    takes_no_retry_list(&ca, &ca.leaf(&["other.test"]), options).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boringssl_takes_no_retry_list_from_a_server_a_certificate_pin_would_pass() {
+    let ca = Ca::new();
+    let outer = Ca::new().leaf(&[PUBLIC_NAME]);
+    let options = TlsOptions {
+        fingerprint: Some(sha256_hex(&outer)),
+        ..TlsOptions::default()
+    };
+    takes_no_retry_list(&ca, &outer, options).await;
+}
+
+fn sha256_hex(leaf: &Leaf) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.leaf_der().as_ref());
+    hex::encode(digest)
+}
+
+/// The outer certificate is good for the public name only, and the inner one for the node's
+/// policy only, so the dial connects only if each handshake is held to its own check.
+async fn takes_the_retry_list(ca: &Ca, inner: &Leaf, options: TlsOptions) {
+    let server =
+        server_presenting(&ca.leaf(&[PUBLIC_NAME]), inner, SERVED_CONFIG, SERVED_KEY).await;
+    let options = TlsOptions {
+        server_name: Some(INNER_NAME.into()),
+        client_fingerprint: Some(ClientFingerprint::Chrome),
+        ech_config_list: Some(STALE_LIST.to_vec()),
+        ..options
+    };
+    let connector = TlsConnector::new(options, ca.trust()).unwrap();
+
+    let result = connect(&connector, server.addr).await;
+    assert!(result.is_ok(), "{}", result.unwrap_err());
+    settle(&server.ech_accepted, 1).await;
+    assert_eq!(server.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(server.ech_accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boringssl_takes_the_retry_list_of_a_verified_server_under_skip_cert_verify() {
+    let ca = Ca::new();
+    let options = TlsOptions {
+        skip_cert_verify: true,
+        ..TlsOptions::default()
+    };
+    takes_the_retry_list(&ca, &Ca::new().leaf(&[INNER_NAME]), options).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boringssl_takes_the_retry_list_of_a_verified_server_under_name_cert_verify() {
+    let ca = Ca::new();
+    let options = TlsOptions {
+        name_cert_verify: Some("other.test".into()),
+        ..TlsOptions::default()
+    };
+    takes_the_retry_list(&ca, &ca.leaf(&["other.test"]), options).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boringssl_takes_the_retry_list_of_a_verified_server_under_a_certificate_pin() {
+    let ca = Ca::new();
+    let inner = Ca::new().leaf(&[INNER_NAME]);
+    let options = TlsOptions {
+        fingerprint: Some(sha256_hex(&inner)),
+        ..TlsOptions::default()
+    };
+    takes_the_retry_list(&ca, &inner, options).await;
 }
 
 /// Reads the first flight and hangs up, so the handshake fails for a reason other than ECH.

@@ -539,8 +539,11 @@ fn verify(
             None => return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE)),
         },
     };
-    let name = public_name.as_ref().unwrap_or(&cx.name);
-    match policy.verify(&chain, name, policy.now()) {
+    let verified = match &public_name {
+        Some(name) => policy.verify_public_name(&chain, name, policy.now()),
+        None => policy.verify(&chain, &cx.name, policy.now()),
+    };
+    match verified {
         Ok(()) => Ok(()),
         Err(err) => {
             {
