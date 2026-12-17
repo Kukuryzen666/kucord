@@ -130,6 +130,17 @@ impl CertPolicy {
         self.verify_path(chain, self.trust.anchors(), server_name, now)
     }
 
+    /// A rejected ECH offer's outer handshake: its `retry_configs` choose who later dials
+    /// encrypt their hello to, so no node setting stands in for this check, as in Go.
+    pub(crate) fn verify_public_name(
+        &self,
+        chain: &[CertificateDer<'_>],
+        public_name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<(), TlsError> {
+        self.verify_path(chain, self.trust.anchors(), public_name, now)
+    }
+
     fn verify_pin(
         &self,
         pin: &[u8; 32],

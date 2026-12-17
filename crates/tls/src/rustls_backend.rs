@@ -28,6 +28,16 @@ struct PolicyVerifier {
     policy: Arc<CertPolicy>,
 }
 
+fn chain_of<'a>(
+    end_entity: &CertificateDer<'a>,
+    intermediates: &[CertificateDer<'a>],
+) -> Vec<CertificateDer<'a>> {
+    let mut chain = Vec::with_capacity(1 + intermediates.len());
+    chain.push(end_entity.clone());
+    chain.extend(intermediates.iter().cloned());
+    chain
+}
+
 impl ServerCertVerifier for PolicyVerifier {
     fn verify_server_cert(
         &self,
@@ -37,11 +47,24 @@ impl ServerCertVerifier for PolicyVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let mut chain = Vec::with_capacity(1 + intermediates.len());
-        chain.push(end_entity.clone());
-        chain.extend(intermediates.iter().cloned());
+        let chain = chain_of(end_entity, intermediates);
         self.policy
             .verify(&chain, server_name, self.policy.now())
+            .map_err(rustls_error)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_ech_rejection(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        public_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let chain = chain_of(end_entity, intermediates);
+        self.policy
+            .verify_public_name(&chain, public_name, self.policy.now())
             .map_err(rustls_error)?;
         Ok(ServerCertVerified::assertion())
     }

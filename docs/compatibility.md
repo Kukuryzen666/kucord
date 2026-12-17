@@ -495,8 +495,11 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   sets `dialer-proxy` is rejected when built.
 - **ECH (`ech-opts`):** works from a `config` or an HTTPS record lookup, on both TLS backends and over QUIC; a
   Shadowsocks `v2ray-plugin` node with `ech-opts` is rejected when built.
-  A server that rejects the ECH offer and sends `retry_configs` gets one more TCP connection with that list (as in
-  sing-box, unlike mihomo); QUIC nodes do not retry.
+  A server that rejects the ECH offer and sends `retry_configs` gets one more connection with that list, over TCP (as
+  in sing-box) and over QUIC (sing-box does not retry there), for each server address dialed; mihomo retries on
+  neither. A Hysteria2 `realm-opts` node offers the list from its next dial. Without a `client-fingerprint`, and always
+  over QUIC, the list is taken only if the server's certificate verifies for the ECH config's `public_name`:
+  `skip-cert-verify`, `name-cert-verify` and `fingerprint` do not apply to a rejected handshake.
 - **sing-mux `brutal-opts`:** performs the exchange so the server paces its sends; see above for the client side.
 - **`bbr-profile`:** `standard` is quinn's BBR; `conservative` and `aggressive` apply the profile's gains, startup
   length and drain rule, without overshoot detection or overestimate avoidance.

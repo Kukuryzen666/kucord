@@ -295,6 +295,10 @@ impl<'a> ClientHello<'a> {
 /// [`ServerSessionMemoryCache`]: crate::server::handy::ServerSessionMemoryCache
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
+    /// Concord: answers each TLS 1.3 handshake's `EncryptedExtensions` with `retry_configs`.
+    #[cfg(feature = "concord-test-ech-retry")]
+    pub ech_retry_configs: Option<Arc<dyn EchRetryConfigs>>,
+
     /// Source of randomness and other crypto.
     pub(super) provider: Arc<CryptoProvider>,
 
@@ -459,6 +463,15 @@ pub struct ServerConfig {
     ///
     /// [RFC8779]: https://datatracker.ietf.org/doc/rfc8879/
     pub cert_decompressors: Vec<&'static dyn compress::CertDecompressor>,
+}
+
+/// Concord: a test server's ECH answer. rustls servers do not decrypt ECH, so an offer is
+/// always rejected; this only chooses the `retry_configs` sent with the rejection.
+#[cfg(feature = "concord-test-ech-retry")]
+pub trait EchRetryConfigs: Debug + Send + Sync {
+    /// The encoded `ECHConfigList` to send, or `None` to send no extension. `offered` is the
+    /// `config_id` of the client's outer ECH extension.
+    fn answer(&self, offered: Option<u8>) -> Option<Vec<u8>>;
 }
 
 impl ServerConfig {

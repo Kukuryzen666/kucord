@@ -12,6 +12,7 @@ pub mod fingerprints;
 mod jls;
 mod options;
 mod policy;
+mod quic;
 mod reality;
 mod record;
 mod record_io;
@@ -36,6 +37,7 @@ pub use fingerprints::{ClientFingerprint, FingerprintSpec};
 pub use jls::JlsAuth;
 pub use options::{REALITY_SHORT_ID_LEN, RealityOptions, TlsOptions};
 pub use policy::CertPolicy;
+pub use quic::{QuicOffer, QuicTls};
 pub use reality::SessionIdSealer;
 pub use record::{TlsRead, TlsWrite};
 pub use record_io::RecordIo;
@@ -72,63 +74,6 @@ pub fn quic_client_config(
         true,
         options.ech_config_list.as_deref(),
     )
-}
-
-/// The QUIC client config of a node; with an ECH lookup the config is built per answer.
-pub struct QuicTls {
-    plain: Arc<ClientConfig>,
-    lazy: Option<LazyQuic>,
-}
-
-struct LazyQuic {
-    lookup: Arc<dyn EchLookup>,
-    options: TlsOptions,
-    trust: Arc<TrustStore>,
-    alpn: Vec<String>,
-    built: ech::ByList<ClientConfig>,
-}
-
-impl QuicTls {
-    pub fn new(
-        options: &TlsOptions,
-        trust: Arc<TrustStore>,
-        alpn: &[&str],
-    ) -> Result<Self, TlsError> {
-        let lookup = options
-            .ech_lookup
-            .clone()
-            .filter(|_| options.ech_config_list.is_none());
-        let options = TlsOptions {
-            ech_lookup: None,
-            ..options.clone()
-        };
-        let plain = quic_client_config(&options, trust.clone(), alpn)?;
-        let lazy = lookup.map(|lookup| LazyQuic {
-            lookup,
-            options,
-            trust,
-            alpn: alpn.iter().map(|proto| (*proto).to_string()).collect(),
-            built: ech::ByList::new(),
-        });
-        Ok(QuicTls { plain, lazy })
-    }
-
-    /// `server_name` is the name the handshake sends, which the ECH lookup is asked for.
-    pub async fn config(&self, server_name: &str) -> io::Result<Arc<ClientConfig>> {
-        let Some(lazy) = &self.lazy else {
-            return Ok(self.plain.clone());
-        };
-        lazy.built
-            .get(&*lazy.lookup, server_name, |list| {
-                let options = TlsOptions {
-                    ech_config_list: Some(list.to_vec()),
-                    ..lazy.options.clone()
-                };
-                let alpn: Vec<&str> = lazy.alpn.iter().map(String::as_str).collect();
-                quic_client_config(&options, lazy.trust.clone(), &alpn)
-            })
-            .await
-    }
 }
 
 /// The global `skip-cert-verify` is passed here by the caller and nowhere else.

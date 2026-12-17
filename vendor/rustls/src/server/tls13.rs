@@ -736,6 +736,23 @@ mod client_hello {
             });
         }
 
+        // Concord: see `EchRetryConfigs`.
+        #[cfg(feature = "concord-test-ech-retry")]
+        if let Some(server) = &config.ech_retry_configs {
+            use crate::msgs::handshake::{
+                EchConfigPayload, EncryptedClientHello, ServerEncryptedClientHello,
+            };
+            let offered = match &hello.encrypted_client_hello {
+                Some(EncryptedClientHello::Outer(outer)) => Some(outer.config_id),
+                _ => None,
+            };
+            if let Some(list) = server.answer(offered) {
+                ep.extensions.encrypted_client_hello_ack = Some(ServerEncryptedClientHello {
+                    retry_configs: Vec::<EchConfigPayload>::read_bytes(&list)?,
+                });
+            }
+        }
+
         let early_data = decide_if_early_data_allowed(cx, hello, resuming, suite, config);
         if early_data == EarlyDataDecision::Accepted {
             ep.extensions.early_data_ack = Some(());

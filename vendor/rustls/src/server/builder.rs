@@ -104,6 +104,9 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
         let require_ems = self.provider.fips();
 
         ServerConfig {
+            // Concord: see `EchRetryConfigs`.
+            #[cfg(feature = "concord-test-ech-retry")]
+            ech_retry_configs: None,
             provider: self.provider,
             verifier: self.state.verifier,
             cert_resolver,

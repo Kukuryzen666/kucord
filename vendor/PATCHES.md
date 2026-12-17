@@ -93,7 +93,10 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Probe Application Data only once the handshake is confirmed, and confirm it on an ACK of a 1-RTT packet | None | Propose with the PTO contracts in `crates/quic/tests/quinn_rfc.rs` (RFC 9002 §6.2.1, RFC 9001 §4.1.2) |
 | quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | None | Small bug-fix PR for 32-bit targets |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | None as of 0.11.19 (`quinn-proto/src/endpoint.rs:1224-1228` exposes only `orig_dst_cid`) | Propose to quinn-rs/quinn alongside `quinn::Incoming::initial_src_cid` |
+| quinn-proto | Handshake error hook on the client config | None | PR keeping the TLS backend's error as the source of the crypto `TransportError`; withdraw the hook with it |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
+| rustls | Verifier entry for the handshake of a rejected ECH offer | None | PR adding the defaulted method to `ServerCertVerifier` |
+| rustls | Test-only server option that answers an ECH offer with `retry_configs` | None | Dropped once rustls servers support ECH; a test fixture is not proposed on its own |
 | shadowsocks | Zero AEAD-2022 UDP padding in both directions | None | Local patch for the UDP interop fixtures |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
@@ -199,7 +202,10 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | quinn-proto | Probe Application Data only once the handshake is confirmed, and confirm it on an ACK of a 1-RTT packet | F164: a client armed an Application Data PTO as soon as its TLS finished, before the server was known to read 1-RTT | No Application Data probes the server cannot yet read. Not measured | none | Reverted, fix by fix: probing Application Data only once the handshake is confirmed (m-hs-probe) turned `crates/quic/tests/quinn_rfc.rs::client_application_pto_waits_for_handshake_done` red; confirming on an ACK of a 1-RTT packet (its hunk reverted) turned `crates/quic/tests/quinn_rfc.rs::client_one_rtt_ack_confirms_the_handshake` red |
 | quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | F165: on a 32-bit target with a window above 4 GiB the span was narrowed before the minimum, defragmenting early | Nothing on 64-bit targets | none | none: only a 32-bit target with a stream or connection window above 4 GiB can tell the two orders apart, and Concord's windows are far smaller (F165) |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | The quinn accessor of the same name needs it | As the quinn `Incoming::initial_src_cid` row | none | none: a type-level accessor; the quinn accessor and its caller, `crates/proxy/src/server/shadowquic/mod.rs`, do not compile without it |
+| quinn-proto | Handshake error hook on the client config | A failed handshake reaches the caller as a `TransportError` holding only the text of the rustls error, so the `retry_configs` of an ECH rejection are lost. No finding number | A QUIC node whose server rotated its ECH keys connects with the server's list instead of failing until its HTTPS record or configuration changes | none | API: `crates/proxy/src/quic/ech_retry_tests.rs::a_rejected_offer_is_retried_once_with_the_servers_list`, `crates/proxy/src/quic/ech_retry_tests.rs::later_dials_offer_the_servers_list` |
 | rustls | Check that a buffered client can be exported to the record engine | A buffered client handed to the record engine could drop retained data, a partial handshake message, pending output or a queued KeyUpdate answer; the last sent the first native record under the new key at sequence zero | TLS nodes on the record engine do not fail after a server KeyUpdate | none | Reverted, in part: refusing a handoff with a queued KeyUpdate answer (m-keyupdate) turned `crates/tls/src/tests/split.rs::a_queued_key_update_answer_rules_out_a_handoff` red; the checks for retained data, a partial handshake message and pending output were not reverted on their own |
+| rustls | Verifier entry for the handshake of a rejected ECH offer | A verifier that accepts a server by a pin, another name or no check at all for ordinary handshakes also accepted the server of a rejected ECH offer, whose `retry_configs` then became the node's ECH list. No finding number | A node takes retry configs only from a server verified for the ECH config's public name | none | Reverted: `crates/proxy/src/quic/ech_retry_tests.rs::skip_cert_verify_does_not_admit_a_retry_list`, `crates/proxy/src/quic/ech_retry_tests.rs::name_cert_verify_does_not_admit_a_retry_list`, `crates/proxy/src/quic/ech_retry_tests.rs::a_certificate_pin_does_not_admit_a_retry_list`, `crates/tls/src/tests/ech_retry.rs::rustls_takes_no_retry_list_from_a_server_skip_cert_verify_let_through` |
+| rustls | Test-only server option that answers an ECH offer with `retry_configs` | rustls servers never send `retry_configs`, so nothing in process could reject a QUIC client's ECH offer with a new list | Nothing in a shipped build: the feature is enabled only by a dev-dependency | none | API: `crates/proxy/src/quic/ech_retry_tests.rs::a_rejected_offer_is_retried_once_with_the_servers_list` |
 | shadowsocks | Zero AEAD-2022 UDP padding in both directions | An encoder advanced over unwritten bytes before sealing the packet | The UDP interop fixtures can use nonzero backing storage without transmitting its contents | none | Reverted: `crates/proxy/src/ss/udp/mod.rs::vendor_2022_client_zeroes_udp_padding` and `crates/proxy/src/ss/udp/mod.rs::vendor_2022_server_zeroes_udp_padding` |
 | shadowsocks | Zero the AEAD-2022 request padding | The request padding was sent as uninitialised memory | No heap bytes on the wire in SS2022 TCP requests | none | none: `a_2022_request_under_900_bytes_carries_1_to_900_bytes_of_zero_padding` in `crates/proxy/src/ss/crypto.rs` reads the padding and requires zeros, but with the change reverted the freshly allocated bytes still came out zero, so it passes; uninitialised memory has no content a test can count on |
 | shadowsocks | Send the first write over as many chunks as it needs | A first write longer than one chunk reported itself written after one chunk, losing the rest | No data loss when a chained protocol's first write exceeds a chunk; the relay's 4 KiB first write never did | Chunk limits 0x3FFF and 0xFFFF are SIP004 and SIP022 maxima (A) | Reverted: `crates/proxy/src/ss/crypto.rs::a_first_write_longer_than_a_chunk_reaches_the_server_whole` |
@@ -824,6 +830,9 @@ behavior change. ShadowQUIC uses it when claiming an authenticating capture.
 - `src/connection/assembler.rs`: the bound on unique buffered bytes takes its minimum in `u64`; narrowing the span
   first truncates it on 32-bit targets.
 - `src/tests/mod.rs`: the exact anti-amplification credit of a first and of a migrating coalesced datagram.
+- `src/crypto/rustls.rs`: `QuicClientConfig::on_handshake_error` calls a hook with the `rustls::Error` that fails a
+  client session's `read_hs`. The `TransportError` built from it keeps only the error's text, and an ECH rejection
+  carries the server's `retry_configs` in the error. A config without a hook, and every server session, is unchanged.
 
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy
@@ -848,6 +857,15 @@ The package archive checksum is `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac
   output, a queued KeyUpdate answer or a pending key refresh, errors and close state; successful export keeps
   traffic sequences and the KeyUpdate schedule. The caller can check eligibility without consuming the connection
   and retain upstream I/O when it is not quiescent.
+- `src/verify.rs`, `src/client/tls13.rs`: a client whose ECH offer was rejected verifies the server through
+  `ServerCertVerifier::verify_ech_rejection`, which by default calls `verify_server_cert`. rustls already passes the
+  public name there, but a verifier cannot tell that call from an ordinary one, and only this one decides whether the
+  server's `retry_configs` reach the caller.
+- `Cargo.toml`, `src/lib.rs`, `src/server/builder.rs`, `src/server/server_conn.rs`, `src/server/tls13.rs`: behind the
+  `concord-test-ech-retry` feature, off by default and enabled only by a dev-dependency, `ServerConfig` takes an
+  `EchRetryConfigs` that is told the `config_id` of each client's outer ECH extension and may answer with the
+  `retry_configs` for that handshake's `EncryptedExtensions`. rustls servers cannot decrypt ECH, so every offer stays
+  rejected; this is what lets a QUIC test server reject one the way a server with rotated keys does.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 ## shadowsocks 1.25.0

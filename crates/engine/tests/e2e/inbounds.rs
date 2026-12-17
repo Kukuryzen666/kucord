@@ -499,9 +499,20 @@ async fn serves_a_concord_client(
     tcp: std::net::SocketAddr,
     udp: std::net::SocketAddr,
 ) {
+    serves_in_a_profile("", listener, client, users, tcp, udp).await;
+}
+
+async fn serves_in_a_profile(
+    head: &str,
+    listener: &str,
+    client: &str,
+    users: [Option<&str>; 2],
+    tcp: std::net::SocketAddr,
+    udp: std::net::SocketAddr,
+) {
     let rig = Rig::new();
     rig.apply(&format!(
-        "proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+        "{head}proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
     ))
     .await
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
@@ -1563,10 +1574,12 @@ async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
             [Some("alice"); 2],
         ),
     ];
+    // A retry list is taken only from a server verified for the public name, skip or not.
+    let trust = format!("tls:\n  custom-certifactes: [{cert_pem:?}]\n");
     for (listener, client, users) in cases {
         timeout(
             Duration::from_secs(30),
-            serves_a_concord_client(&listener, &client, users, tcp, udp),
+            serves_in_a_profile(&trust, &listener, &client, users, tcp, udp),
         )
         .await
         .unwrap_or_else(|_| panic!("{listener}: timed out"));

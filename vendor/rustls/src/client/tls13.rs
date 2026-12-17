@@ -1186,16 +1186,20 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
 
         let now = self.config.current_time()?;
 
-        let cert_verified = self
-            .config
-            .verifier
-            .verify_server_cert(
-                end_entity,
-                intermediates,
-                &self.server_name,
-                &self.server_cert.ocsp_response,
-                now,
-            )
+        // Concord: see `ServerCertVerifier::verify_ech_rejection`.
+        let verify = if cx.data.ech_status == EchStatus::Rejected {
+            verify::ServerCertVerifier::verify_ech_rejection
+        } else {
+            verify::ServerCertVerifier::verify_server_cert
+        };
+        let cert_verified = verify(
+            &*self.config.verifier,
+            end_entity,
+            intermediates,
+            &self.server_name,
+            &self.server_cert.ocsp_response,
+            now,
+        )
             .map_err(|err| {
                 cx.common
                     .send_cert_verify_error_alert(err)

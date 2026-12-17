@@ -89,6 +89,20 @@ pub trait ServerCertVerifier: Debug + Send + Sync {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error>;
 
+    /// Concord: called instead of [`Self::verify_server_cert`] when the server rejected the
+    /// client's ECH offer. `public_name` is the offered config's, and success is what lets the
+    /// server's `retry_configs` out of the handshake, in the error that ends it.
+    fn verify_ech_rejection(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        public_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.verify_server_cert(end_entity, intermediates, public_name, ocsp_response, now)
+    }
+
     /// Verify a signature allegedly by the given server certificate.
     ///
     /// `message` is not hashed, and needs hashing during the verification.

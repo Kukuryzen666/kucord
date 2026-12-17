@@ -233,6 +233,28 @@ async fn boringssl_retries_each_time_the_server_rotates_its_key() {
     a_second_rotation_is_retried_too(Some(ClientFingerprint::Chrome)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rustls_takes_no_retry_list_from_a_server_skip_cert_verify_let_through() {
+    let untrusted = Ca::new();
+    let server = server(&untrusted).await;
+    let options = TlsOptions {
+        server_name: Some(INNER_NAME.into()),
+        skip_cert_verify: true,
+        ech_config_list: Some(STALE_LIST.to_vec()),
+        ..TlsOptions::default()
+    };
+    let connector = TlsConnector::new(options, Ca::new().trust()).unwrap();
+
+    connect(&connector, server.addr).await.unwrap_err();
+    settle(&server.accepts, 1).await;
+    assert_eq!(
+        server.accepts.load(Ordering::SeqCst),
+        1,
+        "no ECH retry dial"
+    );
+    assert_eq!(server.ech_accepted.load(Ordering::SeqCst), 0);
+}
+
 /// Reads the first flight and hangs up, so the handshake fails for a reason other than ECH.
 async fn closing_server() -> Server {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

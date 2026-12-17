@@ -54,6 +54,8 @@ allowed_external_types = [
 enum_no_repr_variant_discriminant_changed = "warn"
 
 [features]
+# Concord: see `server::EchRetryConfigs`; only dev-dependencies turn it on.
+concord-test-ech-retry = []
 aws-lc-rs = ["aws_lc_rs"]
 aws_lc_rs = [
     "dep:aws-lc-rs",

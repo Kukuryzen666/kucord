@@ -86,7 +86,7 @@ concord-test-support = { workspace = true, features = ["tls"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 concord-dns = { workspace = true }
 tempfile = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["concord-test-ech-retry"] }
 tokio-rustls = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -149,7 +149,12 @@ pub(crate) fn retry_list(err: &io::Error) -> Option<Vec<u8>> {
     if let Some(rejection) = source.downcast_ref::<BoringRejection>() {
         return Some(rejection.retry.clone());
     }
-    match source.downcast_ref::<rustls::Error>()? {
+    rejected_with(source.downcast_ref::<rustls::Error>()?)
+}
+
+/// The `ECHConfigList` a server answered a rejected ECH offer with.
+pub(crate) fn rejected_with(err: &rustls::Error) -> Option<Vec<u8>> {
+    match err {
         rustls::Error::PeerIncompatible(PeerIncompatible::ServerRejectedEncryptedClientHello(
             Some(configs),
         )) if !configs.is_empty() => Some(configs.get_encoding()),
