@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
+use concord_common::sync::lock;
 use concord_common::{FlowKey, Network, ProcessInfo, RawSocket};
 use concord_platform::owner::procnet;
 use concord_platform::{FdPressure, InterfaceInfo, Platform};
@@ -10,6 +13,9 @@ use concord_platform::{FdPressure, InterfaceInfo, Platform};
 const PROCFS_FROM_SDK: i32 = 29;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
+const PACKAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const PACKAGE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const PACKAGE_CACHE_MAX_ENTRIES: usize = 512;
 
 /// What the `VpnService` answers. Every call may block, so none of them is made while a lock of the core is held.
 pub trait PlatformHost: Send + Sync + 'static {
@@ -22,11 +28,63 @@ pub trait PlatformHost: Send + Sync + 'static {
 type SdkSource = Box<dyn Fn() -> i32 + Send + Sync>;
 type ProcfsLookup = fn(Network, SocketAddr) -> Option<u32>;
 
+struct CachedPackage {
+    name: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct PackageCache {
+    entries: Mutex<HashMap<i32, CachedPackage>>,
+}
+
+impl PackageCache {
+    fn get(&self, uid: i32) -> Option<String> {
+        let now = Instant::now();
+        let mut entries = lock(&self.entries);
+        if let Some(entry) = entries.get(&uid) {
+            if entry.expires_at > now {
+                return Some(entry.name.clone());
+            }
+            entries.remove(&uid);
+        }
+        None
+    }
+
+    fn insert(&self, uid: i32, name: String) {
+        let now = Instant::now();
+        let ttl = if name.is_empty() {
+            PACKAGE_NEGATIVE_TTL
+        } else {
+            PACKAGE_CACHE_TTL
+        };
+        let mut entries = lock(&self.entries);
+        if entries.len() >= PACKAGE_CACHE_MAX_ENTRIES && !entries.contains_key(&uid) {
+            entries.retain(|_, entry| entry.expires_at > now);
+            if entries.len() >= PACKAGE_CACHE_MAX_ENTRIES {
+                entries.clear();
+            }
+        }
+        entries.insert(
+            uid,
+            CachedPackage {
+                name,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn clear(&self) {
+        lock(&self.entries).clear();
+    }
+}
+
 pub struct AndroidPlatform<C> {
     host: ArcSwapOption<C>,
     sdk_version: OnceLock<SdkSource>,
     pressure: FdPressure,
     procfs: ProcfsLookup,
+    packages: Arc<PackageCache>,
 }
 
 impl<C: PlatformHost> Default for AndroidPlatform<C> {
@@ -46,6 +104,7 @@ impl<C: PlatformHost> AndroidPlatform<C> {
             sdk_version: OnceLock::new(),
             pressure: FdPressure::new(),
             procfs,
+            packages: Arc::new(PackageCache::default()),
         }
     }
 
@@ -56,6 +115,7 @@ impl<C: PlatformHost> AndroidPlatform<C> {
 
     pub fn set_host(&self, host: Option<Arc<C>>) {
         self.host.store(host);
+        self.packages.clear();
     }
 
     pub fn has_host(&self) -> bool {
@@ -80,7 +140,10 @@ impl<C: PlatformHost> Platform for AndroidPlatform<C> {
         let host = self.host.load_full()?;
         let flow = *flow;
         let procfs = (self.sdk_version() < PROCFS_FROM_SDK).then_some(self.procfs);
-        let lookup = tokio::task::spawn_blocking(move || resolve_owner(&*host, procfs, &flow));
+        let packages = Arc::clone(&self.packages);
+        let lookup = tokio::task::spawn_blocking(move || {
+            resolve_owner(&*host, procfs, &packages, &flow)
+        });
         match lookup.await {
             Ok(owner) => owner,
             Err(err) => {
@@ -106,6 +169,7 @@ impl<C: PlatformHost> Platform for AndroidPlatform<C> {
 fn resolve_owner<C: PlatformHost>(
     host: &C,
     procfs: Option<ProcfsLookup>,
+    packages: &PackageCache,
     flow: &FlowKey,
 ) -> Option<ProcessInfo> {
     let uid = match procfs {
@@ -117,9 +181,17 @@ fn resolve_owner<C: PlatformHost>(
         ),
     };
     let unsigned = u32::try_from(uid).ok()?;
+    let name = match packages.get(uid) {
+        Some(name) => name,
+        None => {
+            let resolved = host.resolve_package(uid);
+            packages.insert(uid, resolved.clone());
+            resolved
+        }
+    };
     Some(ProcessInfo {
         uid: Some(unsigned),
-        name: host.resolve_package(uid),
+        name,
         path: String::new(),
     })
 }
@@ -141,6 +213,8 @@ mod tests {
 
     use super::*;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use concord_common::sync::lock;
 
     #[derive(Default)]
@@ -148,6 +222,7 @@ mod tests {
         protected: Mutex<Vec<i32>>,
         refuse: std::sync::atomic::AtomicBool,
         uid_calls: Mutex<Vec<(i32, String, String)>>,
+        package_calls: AtomicUsize,
         uid: i32,
         package: String,
     }
@@ -167,6 +242,7 @@ mod tests {
         }
 
         fn resolve_package(&self, uid: i32) -> String {
+            self.package_calls.fetch_add(1, Ordering::Relaxed);
             format!("{}:{uid}", self.package)
         }
     }
@@ -275,5 +351,41 @@ mod tests {
         assert!(platform.default_interface().is_none());
         assert!(platform.system_dns().is_empty());
         assert!(!platform.fd_pressure());
+    }
+
+    #[tokio::test]
+    async fn repeated_find_owner_for_same_uid_uses_package_cache() {
+        let recorder = Recorder {
+            uid: 10_050,
+            package: "app".into(),
+            ..Recorder::default()
+        };
+        let (platform, recorder) = platform(recorder, 34);
+        let first = platform.find_owner(&flow(Network::Tcp)).await.unwrap();
+        let second = platform.find_owner(&flow(Network::Udp)).await.unwrap();
+        assert_eq!(first.name, "app:10050");
+        assert_eq!(second.name, "app:10050");
+        assert_eq!(recorder.package_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn set_host_clears_package_cache() {
+        let recorder = Recorder {
+            uid: 10_050,
+            package: "app".into(),
+            ..Recorder::default()
+        };
+        let (platform, recorder) = platform(recorder, 34);
+        assert_eq!(
+            platform.find_owner(&flow(Network::Tcp)).await.unwrap().name,
+            "app:10050"
+        );
+        assert_eq!(recorder.package_calls.load(Ordering::Relaxed), 1);
+        platform.set_host(Some(Arc::clone(&recorder)));
+        assert_eq!(
+            platform.find_owner(&flow(Network::Tcp)).await.unwrap().name,
+            "app:10050"
+        );
+        assert_eq!(recorder.package_calls.load(Ordering::Relaxed), 2);
     }
 }

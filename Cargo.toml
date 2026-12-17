@@ -222,110 +222,11 @@ debug = false
 opt-level = 0
 
 [profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
+opt-level = 3
+lto = "thin"
+codegen-units = 4
 panic = "unwind"
 strip = true
-
-# hysteria2 upload used about 10% less CPU with the runtime at 3 (Linux arm64, 4 builds); no size change.
-[profile.release.package.tokio]
-opt-level = 3
-
-[profile.release.package.mio]
-opt-level = 3
-
-[profile.release.package.bytes]
-opt-level = 3
-
-# `z` everywhere else costs these twice the apply time on a large profile.
-[profile.release.package.concord-config]
-opt-level = "s"
-
-[profile.release.package.concord-rules]
-opt-level = "s"
-
-[profile.release.package.concord-tun]
-opt-level = 3
-
-[profile.release.package.concord-netstack]
-opt-level = 3
-
-[profile.release.package.concord-net]
-opt-level = 3
-
-[profile.release.package.concord-tunnel]
-opt-level = 3
-
-[profile.release.package.concord-common]
-opt-level = 3
-
-[profile.release.package.concord-proxy]
-opt-level = 3
-
-[profile.release.package.concord-quic]
-opt-level = 3
-
-[profile.release.package.concord-mesh]
-opt-level = 3
-
-[profile.release.package.concord-transport]
-opt-level = 3
-
-[profile.release.package.concord-tls]
-opt-level = 3
-
-[profile.release.package.concord-inbound]
-opt-level = 3
-
-[profile.release.package.concord-download]
-opt-level = 3
-
-[profile.release.package.concord-group]
-opt-level = 3
-
-[profile.release.package.quinn]
-opt-level = 3
-
-[profile.release.package.quinn-proto]
-opt-level = 3
-
-[profile.release.package.quinn-udp]
-opt-level = 3
-
-[profile.release.package.aes]
-opt-level = 3
-
-[profile.release.package.aes-gcm]
-opt-level = 3
-
-[profile.release.package.ghash]
-opt-level = 3
-
-[profile.release.package.polyval]
-opt-level = 3
-
-[profile.release.package.aws-lc-sys]
-opt-level = 3
-
-[profile.release.package.boring-sys]
-opt-level = 3
-
-# Module and rule validation parses thousands of regexes; 3 cuts ~22 ms on Android arm64 for ~65 KiB.
-[profile.release.package.regex-syntax]
-opt-level = 3
-
-[profile.release.package.fancy-regex]
-opt-level = 3
-
-# Inflating is most of an `.mrs` load; 3 takes a 250k-range set from 14 to 7 ms (macOS arm64) for ~32 KiB.
-[profile.release.package.ruzstd]
-opt-level = 3
-
-# QuickJS runs the MITM scripts; 2 takes 30-40 % off their JSON and regex work on Android arm64
-# for ~320 KiB.
-[profile.release.package.rquickjs-sys]
-opt-level = 2
 
 [patch.crates-io]
 cpufeatures = { path = "vendor/cpufeatures" }

@@ -262,33 +262,27 @@ pub(crate) struct GroupParts {
     pub tasks: Tasks,
 }
 
-struct GroupState {
-    cache: Cache,
-    flights: HashMap<FlightKey, Flight>,
-}
-
 /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
 pub(crate) struct Group {
     parts: GroupParts,
-    state: Mutex<GroupState>,
+    cache: Mutex<Cache>,
+    flights: Mutex<HashMap<FlightKey, Flight>>,
     events: Arc<dyn EventSink>,
 }
 
 impl Group {
     pub(crate) fn cache_usage(&self) -> (u64, u64, u64) {
-        lock(&self.state).cache.usage()
+        lock(&self.cache).usage()
     }
 
     pub(crate) fn try_cache_usage(&self) -> Option<(u64, u64, u64)> {
-        Some(self.state.try_lock().ok()?.cache.usage())
+        Some(self.cache.try_lock().ok()?.usage())
     }
 
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
         Arc::new(Group {
-            state: Mutex::new(GroupState {
-                cache: Cache::new(parts.cache_algorithm, parts.cache_size),
-                flights: HashMap::new(),
-            }),
+            cache: Mutex::new(Cache::new(parts.cache_algorithm, parts.cache_size)),
+            flights: Mutex::new(HashMap::new()),
             parts,
             events,
         })
@@ -299,13 +293,12 @@ impl Group {
     }
 
     pub(crate) fn clear_cache(&self) {
-        let mut state = lock(&self.state);
-        state.flights.clear();
-        state.cache.clear();
+        lock(&self.flights).clear();
+        lock(&self.cache).clear();
     }
 
     fn cached(&self, query: &hickory_proto::op::Query) -> Option<Entry> {
-        msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
+        msg::with_cache_key(query, |key| lock(&self.cache).get(key))
     }
 
     fn should_ip_fallback(&self, ip: IpAddr) -> bool {
@@ -382,26 +375,26 @@ impl Group {
                 .as_ref()
                 .ok()
                 .and_then(|batch| Entry::from_batch(query, batch));
-            let successor = {
-                let mut state = lock(&group.state);
-                if state
-                    .flights
+            let (took_flight, successor) = {
+                let mut flights = lock(&group.flights);
+                if flights
                     .get(&key)
                     .is_some_and(|rx| rx.same_channel(&tx.subscribe()))
                 {
-                    state.flights.remove(&key);
-                    if let Some((key, entry)) = cached {
-                        state.cache.put(key, entry);
-                    }
-                    (result.is_err() && matches!(retry, Retry::Once)).then(|| {
+                    flights.remove(&key);
+                    let successor = (result.is_err() && matches!(retry, Retry::Once)).then(|| {
                         let (next_tx, next_rx) = watch::channel(None);
-                        state.flights.insert(key.clone(), next_rx);
+                        flights.insert(key.clone(), next_rx);
                         next_tx
-                    })
+                    });
+                    (true, successor)
                 } else {
-                    None
+                    (false, None)
                 }
             };
+            if took_flight && let Some((cache_key, entry)) = cached {
+                lock(&group.cache).put(cache_key, entry);
+            }
             let (answer, id) = match result {
                 Ok(batch) => {
                     let id = trace.emit(
@@ -437,15 +430,15 @@ impl Group {
             dialer::through(),
         );
         let (tx, rx) = {
-            let mut state = lock(&self.state);
+            let mut flights = lock(&self.flights);
             // A flight task that panicked or was stopped leaves its entry with no sender.
-            if let Some(rx) = state.flights.get(&key)
+            if let Some(rx) = flights.get(&key)
                 && rx.has_changed().is_ok()
             {
                 return rx.clone();
             }
             let (tx, rx) = watch::channel(None);
-            state.flights.insert(key.clone(), rx.clone());
+            flights.insert(key.clone(), rx.clone());
             (tx, rx)
         };
         self.spawn_flight(key, asked.to_owned(), initiator, tx, retry);
@@ -758,7 +751,7 @@ mod memory_tests {
     #[tokio::test]
     async fn busy_groups_do_not_produce_partial_totals() {
         let (resolver, _) = build(&config(&["127.0.0.1".into()]));
-        let guard = concord_common::sync::lock(&resolver.default.state);
+        let guard = concord_common::sync::lock(&resolver.default.cache);
         let stats = resolver.memory_usage();
         assert_eq!(stats.main_cache.0, 0);
         assert_eq!(stats.cache_storage_bytes, None);
@@ -775,7 +768,7 @@ mod memory_tests {
         let (resolver, _) = build(&cfg);
         let expected = resolver.memory_usage();
         assert_eq!(expected.fake_ip_v4.unwrap().0, 0);
-        let state = &resolver.main.state;
+        let state = &resolver.main.cache;
         let (held, ready) = std::sync::mpsc::sync_channel(0);
         let (release, resume) = std::sync::mpsc::sync_channel(0);
         std::thread::scope(|scope| {

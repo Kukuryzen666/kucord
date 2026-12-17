@@ -54,17 +54,34 @@ pub(crate) fn put32(out: &mut [u8], at: usize, value: u32) -> Option<()> {
 
 /// The one's-complement sum of `data` added to `sum`, not yet folded.
 pub fn sum_bytes(mut sum: u64, data: &[u8]) -> u64 {
-    let (chunks, rest) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let (added, carry) = sum.overflowing_add(u64::from_be_bytes(*chunk));
+    for block in data.chunks(65_536) {
+        let (chunks16, rem16) = block.as_chunks::<16>();
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        let mut s3 = 0u64;
+        for c in chunks16 {
+            s0 += u64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+            s1 += u64::from(u32::from_be_bytes([c[4], c[5], c[6], c[7]]));
+            s2 += u64::from(u32::from_be_bytes([c[8], c[9], c[10], c[11]]));
+            s3 += u64::from(u32::from_be_bytes([c[12], c[13], c[14], c[15]]));
+        }
+        let (chunks4, rest) = rem16.as_chunks::<4>();
+        for c in chunks4 {
+            s0 += u64::from(u32::from_be_bytes(*c));
+        }
+        if !rest.is_empty() {
+            let mut tail = [0u8; 4];
+            if let Some(head) = tail.get_mut(..rest.len()) {
+                head.copy_from_slice(rest);
+            }
+            s1 += u64::from(u32::from_be_bytes(tail));
+        }
+        let block_sum = (s0 + s1) + (s2 + s3);
+        let (added, carry) = sum.overflowing_add(block_sum);
         sum = added + u64::from(carry);
     }
-    let mut tail = [0u8; 8];
-    if let Some(head) = tail.get_mut(..rest.len()) {
-        head.copy_from_slice(rest);
-    }
-    let (added, carry) = sum.overflowing_add(u64::from_be_bytes(tail));
-    added + u64::from(carry)
+    sum
 }
 
 pub fn fold(mut sum: u64) -> u16 {
@@ -1071,5 +1088,41 @@ mod tests {
         let packet = udp_packet("8.8.8.8:53", "10.0.0.2:5000", &[1; 100]);
         assert_eq!(fragment_count(&packet, 1500), Some(1));
         assert_eq!(fragment_count(&packet, 24), None);
+    }
+
+    fn scalar_sum_bytes(mut sum: u64, data: &[u8]) -> u64 {
+        let (chunks, rest) = data.as_chunks::<8>();
+        for chunk in chunks {
+            let (added, carry) = sum.overflowing_add(u64::from_be_bytes(*chunk));
+            sum = added + u64::from(carry);
+        }
+        let mut tail = [0u8; 8];
+        if let Some(head) = tail.get_mut(..rest.len()) {
+            head.copy_from_slice(rest);
+        }
+        let (added, carry) = sum.overflowing_add(u64::from_be_bytes(tail));
+        added + u64::from(carry)
+    }
+
+    #[test]
+    fn sum_bytes_matches_scalar_across_lengths_and_initial_sums() {
+        let lengths = [
+            0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 63, 64, 1500, 9000, 65535, 65536, 70000,
+        ];
+        let inits = [0u64, 1, 0xFFFF, 0x1234_5678_9abc_def0, u64::MAX];
+        let max_len = *lengths.iter().max().unwrap();
+        let buf: Vec<u8> = (0..max_len)
+            .map(|i| ((i.wrapping_mul(131)).wrapping_add(i >> 7)) as u8)
+            .collect();
+        for &len in &lengths {
+            let slice = &buf[..len];
+            for &init in &inits {
+                assert_eq!(
+                    fold(sum_bytes(init, slice)),
+                    fold(scalar_sum_bytes(init, slice)),
+                    "mismatch for len={len}, init={init:#x}"
+                );
+            }
+        }
     }
 }

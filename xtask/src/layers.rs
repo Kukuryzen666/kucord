@@ -10,7 +10,9 @@ use serde_json::Value;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opt {
     Inherit,
+    #[allow(dead_code, reason = "supported release profile override")]
     Size,
+    #[allow(dead_code, reason = "supported release profile override")]
     Speed,
 }
 
@@ -28,11 +30,11 @@ impl Opt {
 /// Each crate, its release `opt-level`, and exactly the workspace crates it
 /// depends on directly.
 const LAYERS: &[(&str, Opt, &[&str])] = &[
-    ("concord-common", Opt::Speed, &[]),
-    ("concord-config", Opt::Size, &["concord-common"]),
+    ("concord-common", Opt::Inherit, &[]),
+    ("concord-config", Opt::Inherit, &["concord-common"]),
     (
         "concord-rules",
-        Opt::Size,
+        Opt::Inherit,
         &["concord-common", "concord-config"],
     ),
     ("concord-platform", Opt::Inherit, &["concord-common"]),
@@ -43,23 +45,23 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-net",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-platform"],
     ),
     (
         "concord-tls",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-platform"],
     ),
     (
         "concord-transport",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-tls"],
     ),
-    ("concord-quic", Opt::Speed, &["concord-common"]),
+    ("concord-quic", Opt::Inherit, &["concord-common"]),
     (
         "concord-mesh",
-        Opt::Speed,
+        Opt::Inherit,
         &[
             "concord-common",
             "concord-config",
@@ -71,7 +73,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-proxy",
-        Opt::Speed,
+        Opt::Inherit,
         &[
             "concord-common",
             "concord-config",
@@ -96,12 +98,12 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-download",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-platform", "concord-tls"],
     ),
     (
         "concord-group",
-        Opt::Speed,
+        Opt::Inherit,
         &[
             "concord-common",
             "concord-config",
@@ -113,7 +115,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-tunnel",
-        Opt::Speed,
+        Opt::Inherit,
         &[
             "concord-common",
             "concord-rules",
@@ -125,17 +127,17 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     (
         "concord-inbound",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-platform"],
     ),
     (
         "concord-netstack",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-platform"],
     ),
     (
         "concord-tun",
-        Opt::Speed,
+        Opt::Inherit,
         &["concord-common", "concord-platform", "concord-netstack"],
     ),
     (
@@ -504,12 +506,12 @@ mod tests {
             .collect();
         assert!(opt_level_problems(&levels).is_empty());
 
-        levels.remove("concord-tunnel");
+        levels.insert("concord-tunnel".to_string(), Some("s".to_string()));
         levels.insert("concord-new".to_string(), Some("3".to_string()));
         assert_eq!(
             opt_level_problems(&levels),
             [
-                "concord-tunnel is built with opt-level inherited in release, the layer table says Speed",
+                "concord-tunnel is built with opt-level s in release, the layer table says Inherit",
                 "concord-new has a release profile but no entry in the layer table",
             ]
         );
