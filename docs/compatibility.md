@@ -8,7 +8,7 @@ deliberate differences, what is left out, and what is supported only in part.
 | Handling | When |
 |---|---|
 | The profile is rejected, and the built-in empty config runs instead, routing everything direct | The profile is wrong: an unknown or malformed rule, an illegal field, a reference to something that does not exist |
-| The node is set aside with a warning | The node uses something Concord does not support, or its options cannot be built into a working node (a certificate that cannot be read, a malformed fingerprint pin, REALITY over `ws`). A group left empty by this, or whose selected node was set aside, refuses connections instead of falling back to another member; `empty-fallback` applies when given |
+| The node is set aside with a warning | The node uses something Concord does not support, or its options cannot be built into a working node (a certificate that cannot be read, a malformed fingerprint pin). A group left empty by this, or whose selected node was set aside, refuses connections instead of falling back to another member; `empty-fallback` applies when given |
 | The key is ignored, with a warning | The result differs from mihomo on this platform, mihomo reports an error too, or a declaration for a Concord extension has no effect |
 | The key is ignored, noted at `info` | The result matches mihomo on this platform and mihomo reports no error |
 | The key is accepted with no effect and no report | It only picks how mihomo does something that Concord does its own way, such as `geodata-mode`, `geox-url.geoip`, `geodata-loader`, `geosite-matcher`, `etag-support`, `tun.stack` and the TUN's `gso-max-size`, `recvmsgx`, `sendmsgx` and `processors-per-channel` |
@@ -55,7 +55,8 @@ listener closed, which is a `warning` with the code `out_of_range`. Any other nu
 the code is `proxy_option` on a node, `listener_option` on a listener and `out_of_range` elsewhere. A number that picks
 a protocol version, such as `version` on `snell`, is still refused. Settings whose loss
 would change routing or widen exposure are never ignored silently, and keys that name a server's identity
-(`fingerprint`, `certificate`, `reality-opts`) are never dropped while the node keeps working.
+(`fingerprint`, `certificate`, `reality-opts`) are never dropped while the node keeps working, except that
+`reality-opts` on a `ws` node with TLS is ignored as in mihomo and noted at `info`.
 
 A top-level, `dns`, `tun`, `sniffer`, `ntp`, `geox-url` or `profile` key that mihomo does not have is ignored with an
 `unknown_key` entry at `info`, where mihomo ignores it silently. A key whose value defines a YAML anchor, such as
@@ -313,7 +314,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - Shadowsocks ciphers that only `sing-shadowsocks2` has: `aes-192-gcm`, `aes-192-ccm`, `chacha8-ietf-poly1305`,
   `xchacha8-ietf-poly1305`, `rabbit128-poly1305`, `aegis-128l`, `aegis-256`, `aez-384`, `deoxys-ii-256-128`,
   `lea-{128,192,256}-gcm`, `ascon128`, `ascon128a` and `2022-blake3-aes-{128,256}-ccm`; the node is set aside with a
-  warning.
+  warning. Trojan outbound `ss-opts.method` likewise does not support `AES-192-GCM`, `AES-192-CCM`,
+  `CHACHA8-IETF-POLY1305` or `XCHACHA8-IETF-POLY1305`.
 - Hysteria `faketcp`; ShadowQUIC over QUIC v2.
 - sing-mux brutal on the client's own socket, which needs a Linux kernel module. The sing-mux exchange is done, so
   the server still paces its sends.
@@ -323,7 +325,13 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   connected before its handshake (on macOS always, on Linux once the server's cookie is cached): of several server
   addresses the first is used, and one that does not answer holds the connection until the system's connect timeout
   instead of handing over to the next address.
-- SSH RSA host keys. Modern servers offer ed25519; RSA client keys are supported.
+- SSH RSA host keys. Modern servers offer ed25519; RSA client keys are supported. As in mihomo, each `host-key` entry
+  takes the first parseable public key from `authorized_keys`-style lines (skipping blank and `#` lines and leading
+  options or `known_hosts` prefixes, and decoding the base64 key field directly with Go's `StdEncoding` rules), and
+  `host-key-algorithms` ignores RSA names and unknown names rejected by the algorithm parser (logged at `info`); names
+  with a domain suffix (such as vendor extensions or certificate types) stay in the list for handshake negotiation, and
+  the list is rejected only when nothing remains after filtering (a list of only RSA names still reports RSA as
+  unsupported).
 - `global-client-fingerprint`, which mihomo also removed, and a node's `ws-path` and `ws-headers`, which it removed in
   favour of `ws-opts`, so both read only `ws-opts`. The report notes them at `info` and points to
   `ws-opts.path` or `ws-opts.headers` without quoting the values.
@@ -423,7 +431,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `comp-lzo`, which takes LZO-compressed packets in and sends packets uncompressed. As in mihomo, the server
   certificate is checked against `ca` alone, with no host name and no SNI; the client starts no rekey of its own;
   pushed routes, `redirect-gateway` and DNS servers are not applied, since the rules decide what the tunnel
-  carries and `dns` with `remote-dns-resolve` resolves through it; `ca`, `cert`, `key` and the static keys are
+  carries and `dns` with `remote-dns-resolve` resolves through it (accepting only literal UDP/TCP nameservers, as in
+  MASQUE and WireGuard: unsupported entries are skipped with a warning, and the node is rejected if none remain); `ca`,
+  `cert`, `key` and the static keys are
   inline PEM. The tunnel runs on the native IP stack with an MTU of 1500 unless `mtu` says otherwise, kept within
   1280–65495 as for WireGuard, and `ip-stack.mode` is ignored as it is there.
 - **Tailscale:** configured under top-level `mesh.tailscale` (one joined tailnet per profile; `proxies` entries of
@@ -494,7 +504,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   HTTP/1.1 to the control server (the realm `alpn` is ignored and redirects are not followed), and a node that also
   sets `dialer-proxy` is rejected when built.
 - **ECH (`ech-opts`):** works from a `config` or an HTTPS record lookup, on both TLS backends and over QUIC; a
-  Shadowsocks `v2ray-plugin` node with `ech-opts` is rejected when built.
+  `config` string is decoded with Go's `StdEncoding` rules (ignoring `\r`/`\n` and non-zero trailing padding bits).
+  A Shadowsocks `v2ray-plugin` node treats an omitted or `null` `ech-opts` as unset, rejects any other non-map value
+  (matching mihomo's outer type check), and skips the contents of an `ech-opts` map when `tls: false`; when
+  `tls: true`, `ech-opts` is parsed and validated as usual.
   A server that rejects the ECH offer and sends `retry_configs` gets one more connection with that list, over TCP (as
   in sing-box) and over QUIC (sing-box does not retry there), for each server address dialed; mihomo retries on
   neither. A Hysteria2 `realm-opts` node offers the list from its next dial. The list is taken only if the server's
@@ -506,6 +519,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - **WireGuard `amnezia-wg-option`:** runs against amneziawg-go as the server, legacy and version 3. Version 3's
   content-padding addition, the rekey, reject, keepalive and handshake-attempt timings, and the transport-message part
   of random trailers are not applied; the node works and `config.warnings` names the options it sets, at `info`.
+  `remote-dns-resolve` accepts only literal UDP/TCP nameservers, skipping unsupported entries with a warning and
+  rejecting the node if none remain.
+- **Trojan WebSocket ALPN:** as in mihomo, a Trojan `network: ws` node with a `client-fingerprint` (other than
+  `none`), `jls-opts` or `shadow-tls-opts` always offers `http/1.1` in its ClientHello even when `alpn` is set.
 - **Snell `obfs-opts` `shadow-tls`:** works against mihomo's Snell listener with ShadowTLS v2 and v3, over TCP and
   UDP, including Snell v6. Version 6 supports `default`, `unshaped` and `unsafe-raw` modes and an optional
   `userkey` (up to 255 bytes); its PSK must contain 12–255 bytes. Simple-obfs `tls`/`http` is rejected for v6.

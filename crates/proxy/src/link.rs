@@ -18,7 +18,7 @@ mod xhttp_quic;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, Link};
-use crate::tlsmap::{TlsSpec, connector, tls_options};
+use crate::tlsmap::{TlsSpec, connector, has_client_fingerprint, tls_options};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flavor {
@@ -271,7 +271,12 @@ fn transport_names(
             } else {
                 host_header(ws).map_or_else(|| server.to_string(), str::to_string)
             };
-            let alpn = if trojan && alpn_given && tls.shadow_tls.is_none() {
+            let alpn = if trojan
+                && alpn_given
+                && tls.shadow_tls.is_none()
+                && tls.jls.is_none()
+                && !has_client_fingerprint(&tls.client_fingerprint)
+            {
                 tls.alpn.clone()
             } else {
                 WS_ALPN.map(str::to_string).to_vec()
@@ -318,21 +323,14 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
         .reality
         .as_ref()
         .is_some_and(|r| !r.public_key.is_empty());
-    if reality
-        && !matches!(
-            transport,
-            Transport::Tcp
-                | Transport::Grpc(_)
-                | Transport::H2(_)
-                | Transport::Http(_)
-                | Transport::Xhttp(_)
-        )
-    {
-        return Err(BuildError::invalid(format!(
-            "REALITY is not supported over the {} network",
-            transport.name()
-        )));
-    }
+    let mut node_tls;
+    let tls = if reality && matches!(transport, Transport::Ws(_)) {
+        node_tls = tls.clone();
+        node_tls.reality = None;
+        &node_tls
+    } else {
+        tls
+    };
 
     let plain_sni = if tls.server_name.is_empty() {
         server.to_string()
@@ -1616,6 +1614,314 @@ mod jls_tests {
                 .is_ok(),
                 "{kind}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod ws_reality_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use concord_common::{Address, DialCx, Initiator};
+    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_tls::TrustStore;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::{BuildCtx, build_outbound};
+
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+
+    fn parse(value: serde_json::Value) -> Box<concord_config::proxy::ProxyDef> {
+        let ProxyParse::Ok(def) =
+            parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
+        else {
+            panic!("quarantined: {value}");
+        };
+        def
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "loopback test server")]
+    async fn plain_ws_tls_server() -> (u16, String, tokio::task::JoinHandle<String>) {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = made.cert.pem();
+        let cert = rustls::pki_types::CertificateDer::from(made.cert.der().to_vec());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = tls.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let key = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let accept = {
+                use base64::Engine;
+                use sha1::{Digest, Sha1};
+                let mut hash = Sha1::new();
+                hash.update(key.as_bytes());
+                hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                base64::engine::general_purpose::STANDARD.encode(hash.finalize())
+            };
+            let reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let _ = tls.write_all(reply.as_bytes()).await;
+            let _ = tls.flush().await;
+            head
+        });
+        (port, cert_pem, task)
+    }
+
+    #[tokio::test]
+    async fn ws_with_reality_builds_and_uses_verified_plain_tls() {
+        for kind in ["vless", "vmess", "trojan"] {
+            let (port, cert_pem, server) = plain_ws_tls_server().await;
+            let def = parse(json!({
+                "name": "ws-r", "type": kind, "server": "127.0.0.1", "port": port,
+                "uuid": UUID, "cipher": "aes-128-gcm", "password": "pw",
+                "tls": true, "servername": "localhost", "sni": "localhost",
+                "network": "ws", "client-fingerprint": "chrome",
+                "reality-opts": {"public-key": KEY},
+            }));
+            let trust = TrustStore::new(cert_pem.as_bytes(), Vec::new());
+            let outbound =
+                build_outbound(&def, &BuildCtx::new(trust, crate::testing::test_tasks())).unwrap();
+            let env = crate::testing::test_env();
+            let cx = DialCx::new(&env, Initiator::Direct, None);
+            let stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                outbound.connect(&cx, &Address::new("example.com", 80)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(stream);
+            let head = server.await.unwrap();
+            assert!(
+                head.to_ascii_lowercase().contains("upgrade: websocket"),
+                "{kind}: {head}"
+            );
+
+            let (bad_port, _bad_cert, bad_server) = plain_ws_tls_server().await;
+            let untrusted_def = parse(json!({
+                "name": "ws-r", "type": kind, "server": "127.0.0.1", "port": bad_port,
+                "uuid": UUID, "cipher": "aes-128-gcm", "password": "pw",
+                "tls": true, "servername": "localhost", "sni": "localhost",
+                "network": "ws", "client-fingerprint": "chrome",
+                "reality-opts": {"public-key": KEY},
+            }));
+            let untrusted = build_outbound(
+                &untrusted_def,
+                &BuildCtx::new(
+                    TrustStore::new(b"", Vec::new()),
+                    crate::testing::test_tasks(),
+                ),
+            )
+            .unwrap();
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                untrusted.connect(&cx, &Address::new("example.com", 80)),
+            )
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("cert"),
+                "{kind}: expected certificate verification error, got {err}"
+            );
+            bad_server.abort();
+        }
+    }
+
+    #[test]
+    fn ws_with_reality_without_tls_or_with_shadow_tls_still_fails() {
+        for kind in ["vless", "vmess"] {
+            let def = parse(json!({
+                "name": "ws-no-tls", "type": kind, "server": "127.0.0.1", "port": 443,
+                "uuid": UUID, "cipher": "aes-128-gcm",
+                "tls": false, "network": "ws",
+                "reality-opts": {"public-key": KEY},
+            }));
+            let err = build_outbound(
+                &def,
+                &BuildCtx::new(
+                    TrustStore::new(b"", Vec::new()),
+                    crate::testing::test_tasks(),
+                ),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert_eq!(err, "REALITY requires TLS", "{kind}: {err}");
+        }
+        let conflict = parse(json!({
+            "name": "ws-both", "type": "vless", "server": "127.0.0.1", "port": 443,
+            "uuid": UUID, "tls": true, "network": "ws",
+            "reality-opts": {"public-key": KEY},
+            "shadow-tls-opts": {"password": "pw", "version": 3},
+        }));
+        let err = build_outbound(
+            &conflict,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            err, "security modes are mutually exclusive: ShadowTLS, REALITY",
+            "{err}"
+        );
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "loopback test server")]
+    async fn capture_client_hello_alpn(extra: serde_json::Value) -> Vec<String> {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hs = Vec::new();
+            let mut need = 4usize;
+            while hs.len() < need {
+                let mut hdr = [0u8; 5];
+                sock.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(hdr[0], 0x16, "expected TLS handshake record");
+                let len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+                let start = hs.len();
+                hs.resize(start + len, 0);
+                sock.read_exact(&mut hs[start..]).await.unwrap();
+                if hs.len() >= 4 {
+                    let msg_len = (usize::from(hs[1]) << 16)
+                        | (usize::from(hs[2]) << 8)
+                        | usize::from(hs[3]);
+                    need = 4 + msg_len;
+                }
+            }
+            assert_eq!(hs[0], 0x01, "expected ClientHello");
+            let mut rest = &hs[4 + 2 + 32..];
+            let sid_len = usize::from(rest[0]);
+            rest = &rest[1 + sid_len..];
+            let cs_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+            rest = &rest[2 + cs_len..];
+            let comp_len = usize::from(rest[0]);
+            rest = &rest[1 + comp_len..];
+            let exts_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+            let mut exts = &rest[2..2 + exts_len];
+            while exts.len() >= 4 {
+                let kind = u16::from_be_bytes([exts[0], exts[1]]);
+                let len = usize::from(u16::from_be_bytes([exts[2], exts[3]]));
+                let data = &exts[4..4 + len];
+                exts = &exts[4 + len..];
+                if kind == 0x0010 {
+                    let list_len = usize::from(u16::from_be_bytes([data[0], data[1]]));
+                    let mut list = &data[2..2 + list_len];
+                    let mut protos = Vec::new();
+                    while !list.is_empty() {
+                        let plen = usize::from(list[0]);
+                        protos.push(String::from_utf8(list[1..1 + plen].to_vec()).unwrap());
+                        list = &list[1 + plen..];
+                    }
+                    return protos;
+                }
+            }
+            Vec::new()
+        });
+
+        let mut node = json!({
+            "name": "tw", "type": "trojan", "server": "127.0.0.1", "port": port,
+            "password": "pw", "sni": "localhost", "network": "ws",
+        });
+        if let (Some(n), Some(e)) = (node.as_object_mut(), extra.as_object()) {
+            n.extend(e.clone());
+        }
+        let def = parse(node);
+        let outbound = build_outbound(
+            &def,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .unwrap();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            outbound.connect(&cx, &Address::new("example.com", 80)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn trojan_ws_client_hello_alpn_matches_mihomo() {
+        for (label, extra, expected) in [
+            (
+                "fingerprint with custom alpn",
+                json!({"client-fingerprint": "chrome", "alpn": ["h2", "http/1.1"]}),
+                vec!["http/1.1"],
+            ),
+            (
+                "fingerprint with empty alpn",
+                json!({"client-fingerprint": "chrome", "alpn": []}),
+                vec!["http/1.1"],
+            ),
+            (
+                "deprecated fingerprint alias with custom alpn",
+                json!({"client-fingerprint": "chrome_pq", "alpn": ["h2", "http/1.1"]}),
+                vec!["http/1.1"],
+            ),
+            (
+                "jls with custom alpn",
+                json!({"jls-opts": {"username": "u", "password": "p"}, "alpn": ["h2", "http/1.1"]}),
+                vec!["http/1.1"],
+            ),
+            (
+                "shadow-tls with custom alpn",
+                json!({"shadow-tls-opts": {"password": "p", "version": 3}, "alpn": ["h2", "http/1.1"]}),
+                vec!["http/1.1"],
+            ),
+            (
+                "no fingerprint keeps custom alpn",
+                json!({"alpn": ["h2", "http/1.1"]}),
+                vec!["h2", "http/1.1"],
+            ),
+            (
+                "fingerprint none keeps custom alpn",
+                json!({"client-fingerprint": "none", "alpn": ["h2", "http/1.1"]}),
+                vec!["h2", "http/1.1"],
+            ),
+        ] {
+            let actual = capture_client_hello_alpn(extra).await;
+            assert_eq!(actual, expected, "{label}");
         }
     }
 }

@@ -4,10 +4,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine;
 
 use concord_common::Initiator;
-use concord_config::proxy::{TlsOpts, deprecated_fingerprint};
+use concord_config::proxy::{TlsOpts, decode_ech_config, deprecated_fingerprint};
 use concord_tls::{ClientFingerprint, EchLookup, RealityOptions, TlsConnector, TlsOptions};
 use concord_transport::current_dial_scope;
 
@@ -51,18 +50,26 @@ pub(crate) struct TlsSpec {
 /// This mihomo has dropped `global-client-fingerprint`, so only the node's own value counts;
 /// an unknown name is ignored, as `GetFingerprint` does. The deprecated uTLS names are read as
 /// the modern fingerprint the config warning names.
-pub(crate) fn client_fingerprint(node: &str) -> Option<ClientFingerprint> {
+fn parse_fingerprint(node: &str) -> Result<Option<ClientFingerprint>, &str> {
     if node.is_empty() {
-        return None;
+        return Ok(None);
     }
     let node = deprecated_fingerprint(node).unwrap_or(node);
-    match ClientFingerprint::from_str(node) {
-        Ok(fingerprint) => Some(fingerprint),
-        Err(_) => {
-            tracing::warn!("unknown client-fingerprint {node:?} ignored");
+    ClientFingerprint::from_str(node).map(Some).map_err(|_| node)
+}
+
+pub(crate) fn client_fingerprint(node: &str) -> Option<ClientFingerprint> {
+    match parse_fingerprint(node) {
+        Ok(fingerprint) => fingerprint,
+        Err(bad) => {
+            tracing::warn!("unknown client-fingerprint {bad:?} ignored");
             None
         }
     }
+}
+
+pub(crate) fn has_client_fingerprint(node: &str) -> bool {
+    matches!(parse_fingerprint(node), Ok(Some(fp)) if fp != ClientFingerprint::None)
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -107,15 +114,9 @@ pub(crate) fn tls_options(
             (None, Some(lookup))
         }
         Some(ech) => (
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(ech.config.as_bytes())
-                    .map_err(|err| {
-                        BuildError::invalid(format!(
-                            "base64 decode ech config string failed: {err}"
-                        ))
-                    })?,
-            ),
+            Some(decode_ech_config(&ech.config).map_err(|err| {
+                BuildError::invalid(format!("base64 decode ech config string failed: {err}"))
+            })?),
             None,
         ),
     };
@@ -572,6 +573,40 @@ mod tests {
     async fn an_unusable_answer_fails_the_handshake_not_the_build() {
         let (_, result) = handshake_with("", Ok(vec![1, 2, 3])).await;
         assert!(result.unwrap_err().to_string().contains("ech"));
+    }
+
+    #[test]
+    fn ech_config_decodes_like_go_std_encoding() {
+        for (config, expected) in [("AA\r\nAA\n", vec![0, 0, 0]), ("AB==", vec![0])] {
+            let tls = TlsOpts {
+                enabled: true,
+                ech: Some(concord_config::proxy::EchOpts {
+                    enable: true,
+                    config: config.into(),
+                    query_server_name: String::new(),
+                }),
+                ..TlsOpts::default()
+            };
+            let options = tls_options(&tls, spec(), &test_ctx(), false).unwrap();
+            assert_eq!(options.ech_config_list, Some(expected), "{config:?}");
+        }
+        for bad in ["AAAA ", "AA"] {
+            let tls = TlsOpts {
+                enabled: true,
+                ech: Some(concord_config::proxy::EchOpts {
+                    enable: true,
+                    config: bad.into(),
+                    query_server_name: String::new(),
+                }),
+                ..TlsOpts::default()
+            };
+            let err = tls_options(&tls, spec(), &test_ctx(), false).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("base64 decode ech config string failed"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

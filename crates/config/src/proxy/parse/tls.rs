@@ -1,4 +1,24 @@
 use super::*;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+const ECH_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+
+pub fn decode_ech_config(config: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    if config.bytes().any(|b| b == b'\r' || b == b'\n') {
+        let stripped: Vec<u8> = config
+            .bytes()
+            .filter(|&b| b != b'\r' && b != b'\n')
+            .collect();
+        ECH_BASE64.decode(stripped)
+    } else {
+        ECH_BASE64.decode(config.as_bytes())
+    }
+}
 
 pub(super) fn ech_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<EchOpts>> {
     let Some(mut e) = f.sub("ech-opts")? else {
@@ -13,7 +33,7 @@ pub(super) fn ech_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<EchO
         if !caps.ech {
             return quarantine("option 'ech-opts' is not implemented yet");
         }
-        if !out.config.is_empty() && STANDARD.decode(out.config.as_bytes()).is_err() {
+        if !out.config.is_empty() && decode_ech_config(&out.config).is_err() {
             return Err(Fail::Hard(ConfigError::new(
                 "base64 decode ech config string failed",
             )));
@@ -121,6 +141,25 @@ pub(super) fn tls_without_reality(
 ) -> R<TlsOpts> {
     f.ignore("reality-opts", "this type does not use REALITY");
     tls_fields(f, name_key, caps)
+}
+
+/// mihomo ignores `reality-opts` on WebSocket paths when TLS is enabled and no other security
+/// mode conflicts with it (`adapter/outbound/vless.go:157-225`, `:546-556`).
+pub(super) fn ignore_ws_reality(f: &mut Fields<'_>, tls: &TlsOpts, transport: &Transport) {
+    if tls.enabled
+        && tls.shadow_tls.is_none()
+        && tls.jls.is_none()
+        && tls
+            .reality
+            .as_ref()
+            .is_some_and(|r| !r.public_key.is_empty())
+        && matches!(transport, Transport::Ws(_))
+    {
+        f.ignore(
+            "reality-opts",
+            "REALITY is not used over the ws network; using plain TLS",
+        );
+    }
 }
 
 fn tls_fields(f: &mut Fields<'_>, name_key: &str, caps: &Capabilities) -> R<TlsOpts> {

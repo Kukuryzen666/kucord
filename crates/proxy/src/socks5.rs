@@ -34,7 +34,7 @@ pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     user: Option<(&str, &str)>,
 ) -> io::Result<Address> {
     let methods: &[u8] = if user.is_some() {
-        &[VERSION, 2, AUTH_NONE, AUTH_PASSWORD]
+        &[VERSION, 1, AUTH_PASSWORD]
     } else {
         &[VERSION, 1, AUTH_NONE]
     };
@@ -248,7 +248,7 @@ mod tests {
         let mut methods = vec![0u8; usize::from(head[1])];
         io.read_exact(&mut methods).await.unwrap();
         if expect_auth {
-            assert_eq!(methods, [0, 2]);
+            assert_eq!(methods, [2]);
             io.write_all(&[5, 2]).await.unwrap();
             let mut ver_len = [0u8; 2];
             io.read_exact(&mut ver_len).await.unwrap();
@@ -288,6 +288,53 @@ mod tests {
         .unwrap();
         assert_eq!(bound, Address::new("10.0.0.1", 8080));
         assert_eq!(server.await.unwrap(), [5, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn password_auth_succeeds_with_single_method_greeting_server() {
+        let (mut near, mut far) = duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            far.read_exact(&mut greeting).await.unwrap();
+            far.write_all(&[VERSION, AUTH_PASSWORD]).await.unwrap();
+            let mut ver_len = [0u8; 2];
+            far.read_exact(&mut ver_len).await.unwrap();
+            if ver_len[0] != 1 {
+                far.write_all(&[1, 1]).await.unwrap();
+                return false;
+            }
+            let mut name = vec![0u8; usize::from(ver_len[1])];
+            far.read_exact(&mut name).await.unwrap();
+            let mut plen = [0u8; 1];
+            far.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            far.read_exact(&mut pass).await.unwrap();
+            if name != b"user" || pass != b"pw" {
+                far.write_all(&[1, 1]).await.unwrap();
+                return false;
+            }
+            far.write_all(&[1, 0]).await.unwrap();
+            let mut req = [0u8; 3];
+            far.read_exact(&mut req).await.unwrap();
+            let addr = SOCKS.read(&mut far).await.unwrap();
+            far.write_all(&[VERSION, 0, 0, 1, 10, 0, 0, 1, 0x1f, 0x90])
+                .await
+                .unwrap();
+            assert_eq!(greeting, [VERSION, 1, AUTH_PASSWORD]);
+            assert_eq!(req, [VERSION, CMD_CONNECT, 0]);
+            assert_eq!(addr, Address::new("example.com", 443));
+            true
+        });
+        let bound = client_handshake(
+            &mut near,
+            CMD_CONNECT,
+            &Address::new("example.com", 443),
+            Some(("user", "pw")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound, Address::new("10.0.0.1", 8080));
+        assert!(server.await.unwrap());
     }
 
     #[tokio::test]
@@ -724,7 +771,7 @@ mod tests {
                     let Some(first) = read_gun_message(&mut body, &mut buf).await else {
                         return;
                     };
-                    assert_eq!(first, [5, 2, 0, 2]);
+                    assert_eq!(first, [5, 1, 2]);
                     send_gun_message(&mut send, &[5, 2]);
 
                     let Some(auth) = read_gun_message(&mut body, &mut buf).await else {

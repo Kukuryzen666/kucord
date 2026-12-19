@@ -3,9 +3,10 @@ use self::gost_relay::gost_relay_opts;
 mod ss;
 use self::ss::parse_ss;
 mod tls;
+pub use self::tls::decode_ech_config;
 use self::tls::{
-    ech_opts, jls_auth, jls_opts, jls_plugin, plain_tls, reality_opts, shadow_tls_layer, tls_opts,
-    tls_without_reality,
+    ech_opts, ignore_ws_reality, jls_auth, jls_opts, jls_plugin, plain_tls, reality_opts,
+    shadow_tls_layer, tls_opts, tls_without_reality,
 };
 mod masque;
 mod naive;
@@ -15,7 +16,7 @@ mod wireguard;
 use self::wireguard::parse_wireguard;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -267,6 +268,7 @@ fn parse_vmess(f: &mut Fields<'_>, caps: &Capabilities) -> R<VmessOpts> {
     f.has("mekya-opts");
     f.has("mkcp-opts");
     let transport = transport(f, &network, caps)?;
+    ignore_ws_reality(f, &tls, &transport);
     let (packet_addr, xudp, packet_encoding) = packet_fields(f)?;
     Ok(VmessOpts {
         server,
@@ -291,6 +293,7 @@ fn parse_vless(f: &mut Fields<'_>, caps: &Capabilities) -> R<VlessOpts> {
     tls.enabled = f.boolean("tls")?;
     let network = f.string("network")?;
     let transport = transport(f, &network, caps)?;
+    ignore_ws_reality(f, &tls, &transport);
     let (packet_addr, xudp, packet_encoding) = packet_fields(f)?;
     Ok(VlessOpts {
         server,
@@ -317,6 +320,7 @@ fn parse_trojan(f: &mut Fields<'_>, caps: &Capabilities) -> R<TrojanOpts> {
         Transport::H2(_) | Transport::Http(_) => Transport::Tcp,
         other => other,
     };
+    ignore_ws_reality(f, &tls, &transport);
     let ss = match f.sub("ss-opts")? {
         Some(mut o) => Some(TrojanSsOpts {
             enabled: o.boolean("enabled")?,
@@ -918,6 +922,32 @@ mod tests {
             "tls": true, "reality-opts": {"public-key": key}}),
         );
         assert!(texts(&reality_kept).is_empty());
+
+        let ws_note = vec![
+            "reality-opts is ignored: REALITY is not used over the ws network; using plain TLS",
+        ];
+        for node in [
+            json!({"name": "w1", "type": "vless", "server": "x", "port": 1, "uuid": "u",
+                   "tls": true, "network": "ws", "reality-opts": {"public-key": key}}),
+            json!({"name": "w2", "type": "vmess", "server": "x", "port": 1, "uuid": "u",
+                   "cipher": "auto", "tls": true, "network": "ws", "reality-opts": {"public-key": key}}),
+            json!({"name": "w3", "type": "trojan", "server": "x", "port": 1, "password": "p",
+                   "network": "ws", "reality-opts": {"public-key": key}}),
+            json!({"name": "w4", "type": "vless", "server": "x", "port": 1, "uuid": "u",
+                   "tls": true, "network": "ws", "ws-opts": {"v2ray-http-upgrade": true},
+                   "reality-opts": {"public-key": key}}),
+        ] {
+            assert_eq!(texts(&def(node)), ws_note);
+        }
+        for node in [
+            json!({"name": "w5", "type": "vless", "server": "x", "port": 1, "uuid": "u",
+                   "tls": false, "network": "ws", "reality-opts": {"public-key": key}}),
+            json!({"name": "w6", "type": "vless", "server": "x", "port": 1, "uuid": "u",
+                   "tls": true, "network": "ws", "reality-opts": {"public-key": key},
+                   "shadow-tls-opts": {"password": "pw", "version": 3}}),
+        ] {
+            assert!(texts(&def(node)).is_empty());
+        }
     }
 
     #[test]
@@ -1330,5 +1360,30 @@ mod jls_tests {
         ));
         node["jls-opts"] = json!({"username": "name"});
         assert!(parse_proxy(node.as_object().unwrap(), &Capabilities::full()).is_err());
+    }
+
+    #[test]
+    fn ech_config_matches_go_std_encoding() {
+        for config in ["AAAA\n", "AA\r\nAA\n", "AB=="] {
+            let node = json!({"name": "n", "type": "trojan", "server": "a.test", "port": 443,
+                "password": "pw", "ech-opts": {"enable": true, "config": config}});
+            assert!(
+                matches!(
+                    parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap(),
+                    ProxyParse::Ok(_)
+                ),
+                "{config:?}"
+            );
+        }
+        assert_eq!(decode_ech_config("AA\r\nAA\n").unwrap(), [0, 0, 0]);
+        assert_eq!(decode_ech_config("AB==").unwrap(), [0]);
+        for config in ["AAAA ", "AA", "%%%="] {
+            let node = json!({"name": "n", "type": "trojan", "server": "a.test", "port": 443,
+                "password": "pw", "ech-opts": {"enable": true, "config": config}});
+            assert!(
+                parse_proxy(node.as_object().unwrap(), &Capabilities::full()).is_err(),
+                "{config:?}"
+            );
+        }
     }
 }

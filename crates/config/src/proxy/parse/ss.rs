@@ -81,9 +81,12 @@ fn websocket_plugin(o: &mut Fields<'_>, caps: &Capabilities, gost: bool) -> R<V2
             .unwrap_or_else(|| "bing.com".to_string()),
         path: o.string("path")?,
         tls,
-        ech: if !gost || tls {
+        ech: if tls {
             ech_opts(o, caps)?
         } else {
+            if !gost {
+                let _ = o.sub("ech-opts")?;
+            }
             None
         },
         fingerprint: o.string("fingerprint")?,

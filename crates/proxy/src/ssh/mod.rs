@@ -10,6 +10,7 @@ use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use base64::Engine;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
     Tasks,
@@ -350,12 +351,68 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
     Ok(Key::Plain(Arc::new(key)))
 }
 
+const AUTH_KEY_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+
+fn decode_key_after_token(tail: &str) -> Option<PublicKey> {
+    let trimmed = tail.trim();
+    let b64 = trimmed.split([' ', '\t']).next().unwrap_or(trimmed);
+    let bytes = AUTH_KEY_BASE64.decode(b64.as_bytes()).ok()?;
+    PublicKey::from_bytes(&bytes).ok()
+}
+
+/// Matches Go's `ssh.ParseAuthorizedKey` (`metacubex/ssh` `keys.go:105-126,203-286`):
+/// skip blank and `#` lines, decode the base64 key field directly, and if the first
+/// token is not a key type, skip it as an options or `known_hosts` prefix.
+fn parse_authorized_key(input: &str) -> Option<PublicKey> {
+    for raw in input.split('\n') {
+        let line = raw.split('\r').next().unwrap_or(raw).trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((_, tail)) = line.split_once([' ', '\t']) else {
+            continue;
+        };
+        if let Some(key) = decode_key_after_token(tail) {
+            return Some(key);
+        }
+        let mut in_quote = false;
+        let mut prev = 0u8;
+        let mut end = line.len();
+        for (idx, &b) in line.as_bytes().iter().enumerate() {
+            if !in_quote && (b == b' ' || b == b'\t') {
+                end = idx;
+                break;
+            }
+            if b == b'"' && prev != b'\\' {
+                in_quote = !in_quote;
+            }
+            prev = b;
+        }
+        let Some((_, after_opts)) = line.split_at_checked(end) else {
+            continue;
+        };
+        let rest = after_opts.trim_start_matches([' ', '\t']);
+        let Some((_, tail)) = rest.split_once([' ', '\t']) else {
+            continue;
+        };
+        if let Some(key) = decode_key_after_token(tail) {
+            return Some(key);
+        }
+    }
+    None
+}
+
 fn host_keys(opts: &SshOpts) -> Result<Vec<Vec<u8>>, BuildError> {
     opts.host_key
         .iter()
         .map(|text| {
             let invalid = || BuildError::invalid("parse host key: not an OpenSSH public key");
-            let key = PublicKey::from_openssh(text.trim()).map_err(|_| invalid())?;
+            let key = parse_authorized_key(text).ok_or_else(invalid)?;
             if key.algorithm().is_rsa() {
                 return Err(BuildError::unsupported(
                     "ssh RSA host keys are not implemented yet",
@@ -367,20 +424,28 @@ fn host_keys(opts: &SshOpts) -> Result<Vec<Vec<u8>>, BuildError> {
 }
 
 fn algorithms(names: &[String]) -> Result<Vec<Algorithm>, BuildError> {
-    names
-        .iter()
-        .map(|name| {
-            let algorithm = Algorithm::new(name).map_err(|_| {
-                BuildError::invalid(format!("ssh: unknown host key algorithm {name}"))
-            })?;
-            if algorithm.clone().is_rsa() {
-                return Err(BuildError::unsupported(
-                    "ssh RSA host keys are not implemented yet",
-                ));
-            }
-            Ok(algorithm)
-        })
-        .collect()
+    let mut kept = Vec::new();
+    let mut saw_rsa = false;
+    for name in names {
+        let Ok(algorithm) = Algorithm::new(name) else {
+            tracing::info!("ssh: ignoring unknown host key algorithm {name}");
+            continue;
+        };
+        if algorithm.clone().is_rsa() {
+            saw_rsa = true;
+            tracing::info!("ssh: ignoring unsupported RSA host key algorithm {name}");
+            continue;
+        }
+        kept.push(algorithm);
+    }
+    if kept.is_empty() {
+        return Err(if saw_rsa {
+            BuildError::unsupported("ssh RSA host keys are not implemented yet")
+        } else {
+            BuildError::invalid("ssh: no supported host key algorithms")
+        });
+    }
+    Ok(kept)
 }
 
 /// Go's `defaultHostKeyAlgos`, which mihomo leaves in place: ECDSA before Ed25519, so a

@@ -604,7 +604,7 @@ async fn a_node_that_cannot_be_built_is_set_aside_and_the_config_runs() {
     let config = format!(
         "proxies:\n  \
          - {{name: pin, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: true, fingerprint: chrome}}\n  \
-         - {{name: ws-reality, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: true, network: ws, \
+         - {{name: ws-reality, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: false, network: ws, \
          client-fingerprint: chrome, reality-opts: {{public-key: {key}}}}}\n\
          proxy-providers:\n  \
          inline:\n    type: inline\n    payload:\n      \
