@@ -77,14 +77,28 @@ impl ClientFingerprint {
         })
     }
 
+    pub(crate) fn resolve_reality(self, hybrid: bool) -> Self {
+        if self != Self::Random || !hybrid {
+            return self.resolve_random();
+        }
+        static PICKED: std::sync::OnceLock<ClientFingerprint> = std::sync::OnceLock::new();
+        const MODERN: [ClientFingerprint; 4] = [
+            ClientFingerprint::Chrome,
+            ClientFingerprint::Firefox,
+            ClientFingerprint::Safari,
+            ClientFingerprint::Edge,
+        ];
+        *PICKED.get_or_init(|| MODERN[rand::random_range(0..MODERN.len())])
+    }
+
     /// The table entry that describes this value, `None` for `Random` and
     /// `None`, which have no hello of their own.
     pub fn spec(self) -> Option<&'static FingerprintSpec> {
         Some(match self {
             Self::Chrome => &CHROME,
             Self::Chrome120 => &CHROME_120,
-            Self::Firefox | Self::Firefox120 => &FIREFOX,
-            Self::Safari | Self::Safari16 => &SAFARI,
+            Self::Firefox | Self::Firefox120 => &FIREFOX_120,
+            Self::Safari | Self::Safari16 => &SAFARI_16,
             Self::Ios => &IOS,
             Self::Android => &ANDROID,
             Self::Edge => &EDGE,
@@ -92,6 +106,15 @@ impl ClientFingerprint {
             Self::Qq => &QQ,
             Self::Random | Self::None => return Option::None,
         })
+    }
+
+    pub(crate) fn reality_spec(self) -> Option<&'static FingerprintSpec> {
+        match self {
+            Self::Firefox => Some(&FIREFOX),
+            Self::Safari => Some(&SAFARI),
+            Self::Edge => Some(&EDGE_HYBRID),
+            _ => self.spec(),
+        }
     }
 
     /// What the BoringSSL backend can produce for this value, with a warning
@@ -238,6 +261,8 @@ impl Tls13Fingerprint {
 impl FingerprintSpec {
     pub fn offers_mlkem(&self) -> bool {
         self.groups.contains(&GROUP_X25519_MLKEM768)
+            && self.extensions.contains(&Ext::KeyShare)
+            && self.key_shares.contains(&KeyShareKind::X25519MlKem768)
     }
 }
 
@@ -349,6 +374,22 @@ pub static CHROME_120: FingerprintSpec = FingerprintSpec {
     ech_grease: Some(BORING_ECH),
 };
 
+static EDGE_HYBRID: FingerprintSpec = FingerprintSpec {
+    groups: &[
+        GREASE,
+        GROUP_X25519_MLKEM768,
+        GROUP_X25519,
+        GROUP_P256,
+        0x0018,
+    ],
+    key_shares: &[
+        KeyShareKind::Grease,
+        KeyShareKind::X25519MlKem768,
+        KeyShareKind::X25519,
+    ],
+    ..EDGE
+};
+
 pub static EDGE: FingerprintSpec = FingerprintSpec {
     name: "edge",
     grease: true,
@@ -425,6 +466,42 @@ pub static QQ: FingerprintSpec = FingerprintSpec {
 };
 
 pub static FIREFOX: FingerprintSpec = FingerprintSpec {
+    extensions: &[
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups,
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::DelegatedCredentials,
+        Ext::Sct,
+        Ext::KeyShare,
+        Ext::SupportedVersions,
+        Ext::SignatureAlgorithms,
+        Ext::RecordSizeLimit,
+        Ext::CompressCertificate,
+        Ext::EchGrease,
+    ],
+    groups: &[
+        GROUP_X25519_MLKEM768,
+        GROUP_X25519,
+        GROUP_P256,
+        0x0018,
+        0x0019,
+        0x0100,
+        0x0101,
+    ],
+    key_shares: &[
+        KeyShareKind::X25519MlKem768,
+        KeyShareKind::X25519,
+        KeyShareKind::P256,
+    ],
+    cert_compression: &[CERT_ZLIB, CERT_BROTLI],
+    ..FIREFOX_120
+};
+
+pub static FIREFOX_120: FingerprintSpec = FingerprintSpec {
     name: "firefox",
     grease: false,
     permute_extensions: false,
@@ -476,6 +553,48 @@ const APPLE_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018, 0x0019]
 const APPLE_VERSIONS: &[u16] = &[GREASE, TLS13, TLS12, 0x0302, 0x0301];
 
 pub static SAFARI: FingerprintSpec = FingerprintSpec {
+    cipher_suites: &[
+        GREASE, 0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
+        0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    extensions: &[
+        Ext::Grease,
+        Ext::ServerName,
+        Ext::ExtendedMasterSecret,
+        Ext::RenegotiationInfo,
+        Ext::SupportedGroups,
+        Ext::PointFormats,
+        Ext::Alpn,
+        Ext::StatusRequest,
+        Ext::SignatureAlgorithms,
+        Ext::Sct,
+        Ext::KeyShare,
+        Ext::PskModes,
+        Ext::SupportedVersions,
+        Ext::CompressCertificate,
+        Ext::Grease,
+    ],
+    groups: &[
+        GREASE,
+        GROUP_X25519_MLKEM768,
+        GROUP_X25519,
+        GROUP_P256,
+        0x0018,
+        0x0019,
+    ],
+    key_shares: &[
+        KeyShareKind::Grease,
+        KeyShareKind::X25519MlKem768,
+        KeyShareKind::X25519,
+    ],
+    signature_algorithms: &[
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+    ],
+    versions: &[GREASE, TLS13, TLS12],
+    ..SAFARI_16
+};
+
+pub static SAFARI_16: FingerprintSpec = FingerprintSpec {
     name: "safari",
     grease: true,
     permute_extensions: false,

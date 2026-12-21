@@ -558,6 +558,30 @@ fn vless_share_link_options_decode_all_branches() {
 }
 
 #[test]
+fn vless_reality_hybrid_option_keeps_its_three_states() {
+    use crate::proxy::{Capabilities, ProxyKind, ProxyParse, parse_proxy};
+
+    let key = "A".repeat(43);
+    for (query, expected) in [
+        ("", None),
+        ("&support-x25519mlkem768=true", Some(true)),
+        ("&support-x25519mlkem768=false", Some(false)),
+    ] {
+        let link = format!(
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example:443?security=reality&pbk={key}{query}#node"
+        );
+        let proxies = decode_link(&link);
+        let ProxyParse::Ok(node) = parse_proxy(&proxies[0], &Capabilities::full()).unwrap() else {
+            panic!("valid REALITY node was quarantined");
+        };
+        let ProxyKind::Vless(node) = node.kind else {
+            panic!("wrong proxy type");
+        };
+        assert_eq!(node.tls.reality.unwrap().support_x25519_mlkem768, expected);
+    }
+}
+
+#[test]
 fn vmess_json_transports_and_early_data_query_decoding() {
     use base64::Engine as _;
     let encode_vmess = |val: Value| {

@@ -29,7 +29,7 @@ pub(super) fn reality_opts(f: &mut Fields<'_>) -> R<Option<RealityOpts>> {
     let out = RealityOpts {
         public_key: r.req_string("public-key")?,
         short_id: r.string("short-id")?,
-        support_x25519_mlkem768: r.boolean("support-x25519mlkem768")?,
+        support_x25519_mlkem768: r.opt_bool("support-x25519mlkem768")?,
     };
     r.finish()?;
     if !out.public_key.is_empty() {

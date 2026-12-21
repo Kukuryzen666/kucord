@@ -233,6 +233,28 @@ fn short_ids_stay_text_in_every_position() {
 }
 
 #[test]
+fn direct_yaml_reality_hybrid_option_keeps_its_three_states() {
+    let key = "A".repeat(43);
+    for (field, expected) in [
+        ("", None),
+        (", support-x25519mlkem768: true", Some(true)),
+        (", support-x25519mlkem768: false", Some(false)),
+    ] {
+        let yaml = format!(
+            "proxies:\n  - {{name: node, type: vless, server: a.test, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, reality-opts: {{public-key: {key}{field}}}}}\n"
+        );
+        let config = crate::load_str(&yaml, &crate::LoadOptions::default()).unwrap();
+        let crate::ProxyKind::Vless(node) = &config.proxies[0].kind else {
+            panic!("wrong proxy type");
+        };
+        assert_eq!(
+            node.tls.reality.as_ref().unwrap().support_x25519_mlkem768,
+            expected
+        );
+    }
+}
+
+#[test]
 fn compact_rules_match_the_plain_parse() {
     let text = "mixed-port: 7890\nrules:\n  - DOMAIN,a.com,DIRECT # note\n  # comment\n\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - MATCH,PROXY\n  - \"DOMAIN,b.com,DIRECT\"\n  - 'null'\n  - \"\"\nmode: rule\n";
     let compact = parse_document(text).unwrap();

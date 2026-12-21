@@ -173,7 +173,7 @@ pub fn to_json(items: &[Parsed]) -> String {
 }
 
 pub fn reality_hello(fp: ClientFingerprint, mlkem: bool) -> Vec<u8> {
-    let spec = fp.spec().unwrap();
+    let spec = fp.reality_spec().unwrap();
     let ek = vec![0x42u8; 1184];
     build_client_hello(
         crate::fingerprints::Tls13Fingerprint::new(spec).unwrap(),
@@ -253,7 +253,7 @@ async fn dump_hellos_for_the_go_comparison() {
 #[test]
 fn every_encoded_hello_follows_its_spec() {
     for fp in ALL {
-        let spec = fp.spec().unwrap();
+        let spec = fp.reality_spec().unwrap();
         if !spec.tls13 {
             continue;
         }
@@ -294,6 +294,40 @@ fn every_encoded_hello_follows_its_spec() {
                 .collect();
             let unique: BTreeSet<_> = real.iter().collect();
             assert_eq!(real.len(), unique.len(), "{fp} repeats an extension");
+        }
+    }
+}
+
+#[test]
+fn modern_reality_hellos_offer_one_initial_hybrid_share_or_none() {
+    for fp in [
+        ClientFingerprint::Chrome,
+        ClientFingerprint::Firefox,
+        ClientFingerprint::Safari,
+        ClientFingerprint::Edge,
+        ClientFingerprint::Random.resolve_reality(true),
+    ] {
+        for hybrid in [false, true] {
+            let hello = parse_hello(fp.name(), &reality_hello(fp, hybrid));
+            let groups: Vec<_> = hello
+                .groups
+                .iter()
+                .map(String::as_str)
+                .filter(|group| matches!(*group, "11ec" | "001d"))
+                .collect();
+            let shares: Vec<_> = hello
+                .key_shares
+                .iter()
+                .map(String::as_str)
+                .filter(|share| share.starts_with("11ec:") || share.starts_with("001d:"))
+                .collect();
+            let (expected_groups, expected_shares): (&[&str], &[&str]) = if hybrid {
+                (&["11ec", "001d"], &["11ec:1216", "001d:32"])
+            } else {
+                (&["001d"], &["001d:32"])
+            };
+            assert_eq!(groups, expected_groups, "{fp} hybrid={hybrid}");
+            assert_eq!(shares, expected_shares, "{fp} hybrid={hybrid}");
         }
     }
 }
@@ -340,7 +374,7 @@ fn fixed_order_fingerprints_do_not_shuffle() {
 #[test]
 fn padding_brings_short_hellos_to_512() {
     for fp in [
-        ClientFingerprint::Safari,
+        ClientFingerprint::Safari16,
         ClientFingerprint::Ios,
         ClientFingerprint::Edge,
         ClientFingerprint::Qq,

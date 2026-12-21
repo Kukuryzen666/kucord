@@ -125,15 +125,17 @@ pub(crate) fn tls_options(
             if !tls.enabled {
                 return Err(BuildError::invalid("REALITY requires TLS"));
             }
-            if fingerprint.is_none_or(|fp| fp == ClientFingerprint::None) {
+            if !tls.client_fingerprint.is_empty()
+                && fingerprint.is_none_or(|fp| fp == ClientFingerprint::None)
+            {
                 return Err(BuildError::invalid(
-                    "REALITY is based on uTLS, please set a client-fingerprint",
+                    "REALITY requires a valid client-fingerprint",
                 ));
             }
             Some(RealityOptions::parse(
                 &reality.public_key,
                 &reality.short_id,
-                reality.support_x25519_mlkem768,
+                reality.support_x25519_mlkem768.unwrap_or(true),
             )?)
         }
         _ => None,
@@ -335,7 +337,7 @@ mod tests {
             reality: Some(RealityOpts {
                 public_key: "A".repeat(43),
                 short_id: "ab".into(),
-                support_x25519_mlkem768: false,
+                support_x25519_mlkem768: Some(false),
             }),
             ..TlsOpts::default()
         };
@@ -345,11 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn reality_needs_tls_and_a_fingerprint() {
+    fn reality_needs_tls_and_defaults_to_chrome_without_a_fingerprint() {
         let reality = RealityOpts {
             public_key: "A".repeat(43),
             short_id: "ab".into(),
-            support_x25519_mlkem768: false,
+            support_x25519_mlkem768: None,
         };
         let mut tls = TlsOpts {
             reality: Some(reality),
@@ -358,11 +360,54 @@ mod tests {
         let err = tls_options(&tls, spec(), &test_ctx(), false).unwrap_err();
         assert!(err.to_string().contains("requires TLS"));
         tls.enabled = true;
+        assert!(connector(&tls, spec(), &test_ctx(), false).is_ok());
+        tls.client_fingerprint = "nonsense".into();
         let err = tls_options(&tls, spec(), &test_ctx(), false).unwrap_err();
         assert!(err.to_string().contains("client-fingerprint"));
-        tls.client_fingerprint = "chrome".into();
-        let options = tls_options(&tls, spec(), &test_ctx(), false).unwrap();
-        assert!(options.reality.is_some());
+    }
+
+    #[test]
+    fn reality_hybrid_defaults_to_enabled_and_preserves_explicit_choices() {
+        for (configured, expected) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let tls = TlsOpts {
+                enabled: true,
+                client_fingerprint: "chrome".into(),
+                reality: Some(RealityOpts {
+                    public_key: "A".repeat(43),
+                    short_id: "ab".into(),
+                    support_x25519_mlkem768: configured,
+                }),
+                ..TlsOpts::default()
+            };
+            let options = tls_options(&tls, spec(), &test_ctx(), false).unwrap();
+            assert_eq!(options.reality.unwrap().support_x25519mlkem768, expected);
+        }
+    }
+
+    #[test]
+    fn reality_legacy_fingerprint_requires_explicit_hybrid_opt_out() {
+        for configured in [None, Some(true), Some(false)] {
+            let tls = TlsOpts {
+                enabled: true,
+                client_fingerprint: "firefox120".into(),
+                reality: Some(RealityOpts {
+                    public_key: "A".repeat(43),
+                    short_id: "ab".into(),
+                    support_x25519_mlkem768: configured,
+                }),
+                ..TlsOpts::default()
+            };
+            let result = connector(&tls, spec(), &test_ctx(), false);
+            if configured == Some(false) {
+                assert!(result.is_ok());
+            } else {
+                let err = result.err().unwrap().to_string();
+                assert!(
+                    err.contains("firefox120") && err.contains("X25519MLKEM768"),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]

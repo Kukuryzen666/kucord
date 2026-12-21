@@ -74,6 +74,9 @@ async fn dial(server: Arc<MockReality>, connector: &TlsConnector) -> std::io::Re
 async fn round_trips_for_every_fingerprint_and_key_exchange() {
     for (client_mlkem, server_hybrid) in [(false, false), (true, false), (true, true)] {
         for fp in TLS13_FINGERPRINTS {
+            if client_mlkem && fp.reality_spec().is_some_and(|s| !s.offers_mlkem()) {
+                continue;
+            }
             let mut server = MockReality::new();
             server.hybrid = server_hybrid;
             let server = Arc::new(server);
@@ -97,16 +100,12 @@ async fn round_trips_for_every_fingerprint_and_key_exchange() {
             let (_, got) = tokio::join!(writing, reading);
             assert_eq!(got, payload, "{fp}");
             if let TlsConn::Tls13(inner) = &conn {
-                let offered = fp.resolve_random().spec().is_none_or(|s| s.offers_mlkem());
-                let expect_hybrid = client_mlkem && server_hybrid && offered;
-                if fp != ClientFingerprint::Random {
-                    let want = if expect_hybrid && fp.spec().is_some_and(|s| s.offers_mlkem()) {
-                        0x11ec
-                    } else {
-                        0x001d
-                    };
-                    assert_eq!(inner.key_exchange_group(), want, "{fp}");
-                }
+                let want = if client_mlkem && server_hybrid {
+                    0x11ec
+                } else {
+                    0x001d
+                };
+                assert_eq!(inner.key_exchange_group(), want, "{fp}");
             }
         }
     }

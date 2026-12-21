@@ -322,14 +322,30 @@ impl HandshakeCore {
         fingerprint: Option<ClientFingerprint>,
         alpn: Vec<String>,
         policy: Arc<CertPolicy>,
+        reality_hybrid: Option<bool>,
     ) -> Result<Self, TlsError> {
-        let resolved = fingerprint
+        let requested = fingerprint
             .filter(|fp| *fp != ClientFingerprint::None)
-            .unwrap_or(ClientFingerprint::Chrome)
-            .resolve_random();
-        let spec = match resolved.spec().and_then(Tls13Fingerprint::new) {
-            Some(spec) => spec,
+            .unwrap_or(ClientFingerprint::Chrome);
+        let (resolved, profile) = match reality_hybrid {
+            Some(hybrid) => {
+                let resolved = requested.resolve_reality(hybrid);
+                (resolved, resolved.reality_spec())
+            }
             None => {
+                let resolved = requested.resolve_random();
+                (resolved, resolved.spec())
+            }
+        };
+        let require_hybrid = reality_hybrid == Some(true);
+        let spec = match profile.and_then(Tls13Fingerprint::new) {
+            Some(spec) if !require_hybrid || spec.spec().offers_mlkem() => spec,
+            _ if require_hybrid => {
+                return Err(TlsError::Config(format!(
+                    "client-fingerprint {resolved} does not support X25519MLKEM768 for REALITY"
+                )));
+            }
+            _ => {
                 tracing::warn!(
                     "client-fingerprint {resolved} has no TLS 1.3 hello for REALITY; using chrome"
                 );
@@ -465,7 +481,12 @@ impl RealityClient {
         tasks: &Option<Tasks>,
     ) -> Result<Self, TlsError> {
         let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
-        let core = HandshakeCore::build(fingerprint, alpn, policy)?;
+        let core = HandshakeCore::build(
+            fingerprint,
+            alpn,
+            policy,
+            Some(options.support_x25519mlkem768),
+        )?;
         let browser = browser_for(core.spec.spec(), tasks);
         Ok(Self {
             auth: ClientAuth::Reality(options),
@@ -585,7 +606,12 @@ impl DecoyClient {
         hybrid: HybridShare,
     ) -> Result<Self, TlsError> {
         let policy = Arc::new(CertPolicy::new(options, trust)?);
-        let core = HandshakeCore::build(options.client_fingerprint, options.alpn.clone(), policy)?;
+        let core = HandshakeCore::build(
+            options.client_fingerprint,
+            options.alpn.clone(),
+            policy,
+            None,
+        )?;
         Ok(Self { hybrid, core })
     }
 

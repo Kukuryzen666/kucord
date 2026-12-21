@@ -192,6 +192,7 @@ fn encode_key_share(
     spec: &FingerprintSpec,
     params: &HelloParams<'_>,
     group_grease: u16,
+    hybrid: Option<&[u8]>,
     p256: &mut impl FnMut() -> Result<Vec<u8>, TlsError>,
 ) -> Result<Vec<u8>, TlsError> {
     let mut shares = Vec::with_capacity(1300);
@@ -203,7 +204,7 @@ fn encode_key_share(
                 shares.push(0);
             }
             KeyShareKind::X25519MlKem768 => {
-                let Some(encapsulation) = params.mlkem_encapsulation_key else {
+                let Some(encapsulation) = hybrid else {
                     continue;
                 };
                 put_u16(&mut shares, GROUP_X25519_MLKEM768);
@@ -265,13 +266,13 @@ struct ExtEncoder<'a, R, F> {
     protocols: &'a [String],
     grease: Grease,
     greases_seen: usize,
+    hybrid: Option<&'a [u8]>,
     rng: &'a mut R,
     p256: &'a mut F,
 }
 
 impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
     fn encode(&mut self, ext: Ext) -> Result<EncodedExt, TlsError> {
-        let mlkem = self.params.mlkem_encapsulation_key.is_some();
         let (kind, data) = match ext {
             Ext::Grease => {
                 self.greases_seen += 1;
@@ -295,7 +296,7 @@ impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
                     .groups
                     .iter()
                     .copied()
-                    .filter(|group| wanted_group(*group, mlkem))
+                    .filter(|group| wanted_group(*group, self.hybrid.is_some()))
                     .collect();
                 (
                     EXT_SUPPORTED_GROUPS,
@@ -322,7 +323,13 @@ impl<R: Rng, F: FnMut() -> Result<Vec<u8>, TlsError>> ExtEncoder<'_, R, F> {
             Ext::Sct => (EXT_SCT, Vec::new()),
             Ext::KeyShare => (
                 EXT_KEY_SHARE,
-                encode_key_share(self.spec, self.params, self.grease.group, self.p256)?,
+                encode_key_share(
+                    self.spec,
+                    self.params,
+                    self.grease.group,
+                    self.hybrid,
+                    self.p256,
+                )?,
             ),
             Ext::PskModes => (EXT_PSK_KEY_EXCHANGE_MODES, vec![1, 1]),
             Ext::SupportedVersions => (
@@ -411,6 +418,9 @@ pub(crate) fn build_client_hello_with(
         protocols: &protocols,
         grease,
         greases_seen: 0,
+        hybrid: params
+            .mlkem_encapsulation_key
+            .filter(|_| spec.offers_mlkem()),
         rng,
         p256,
     };
@@ -557,8 +567,8 @@ mod tests {
                 },
             ),
             (
-                "firefox",
-                ClientFingerprint::Firefox.spec().unwrap(),
+                "firefox120",
+                ClientFingerprint::Firefox120.spec().unwrap(),
                 HelloParams {
                     server_name: Some("example.com"),
                     alpn: HelloAlpn::Standard(&[]),
@@ -568,8 +578,8 @@ mod tests {
                 },
             ),
             (
-                "safari",
-                ClientFingerprint::Safari.spec().unwrap(),
+                "safari16",
+                ClientFingerprint::Safari16.spec().unwrap(),
                 HelloParams {
                     server_name: Some("example.com"),
                     alpn: HelloAlpn::Standard(&[]),
@@ -661,12 +671,12 @@ mod tests {
                 "77816ce6ea9269cf685675edabeb0935c9eaa817a6070cd59334df1a83eedae4",
             ),
             (
-                "firefox",
+                "firefox120",
                 654,
                 "e4857d8880a2603a442f05998415b41b8dc5cb052f479d747f1be572426fd726",
             ),
             (
-                "safari",
+                "safari16",
                 512,
                 "d682dc7f24dde59e506cd34c11ab3d8d1fecdbb95985369fed142b669b8a754f",
             ),

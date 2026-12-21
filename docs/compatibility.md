@@ -147,6 +147,11 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Default route options of the TUN on Windows, with `auto-route` | Left as another program sets them. A RAS connection that uses the default gateway on the remote network disables the TUN's default route and makes its metric automatic, so traffic can go past the TUN | The default route is enabled again and the metric set back to 0, in the address families the TUN routes, at start and on every interface or route change, noted at `info`. As in newer sing-tun |
 | A failure while taking the TUN down | Dropped | Logged, a route that cannot be removed as an error. In the Rust API, `TunRunner::stop` returns nothing |
 
+Outbound REALITY offers the hybrid X25519MLKEM768 key share by default. A missing client fingerprint uses Chrome.
+A legacy fingerprint without hybrid support is refused when hybrid is enabled.
+`reality-opts.support-x25519mlkem768: false` keeps the legacy X25519-only offer for servers that need it.
+Authentication failure never retries with a weaker offer.
+
 TCP JLS does not resume sessions. Its native Hello matches the AES-capable Go jls-tls default
 (the cipher order can differ from Go on CPUs without AES acceleration), including TLS 1.2 in the offer,
 but this handshake engine only completes TLS 1.3 with X25519 or X25519MLKEM768. A peer selecting TLS 1.2,
