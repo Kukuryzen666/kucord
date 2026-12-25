@@ -132,6 +132,7 @@ impl ReadLayer for ResponseHead {
 const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 const SERVER_HANDSHAKE: [u8; 3] = [0x16, 0x03, 0x03];
 const CLIENT_HANDSHAKE: [u8; 2] = [0x16, 0x03];
+const TLS_ALERT: u8 = 0x15;
 const APPLICATION_DATA: [u8; 3] = [0x17, 0x03, 0x03];
 const PADDING_HEADER: usize = 16 + 1 + 2 + 2;
 const BUFFER_LIMIT: usize = 8192 - PADDING_HEADER;
@@ -260,6 +261,15 @@ fn apply_padding(
     out.resize(out.len() + padding, 0);
 }
 
+/// Go's `tls.Conn.Read` takes a raw 0x15 right after a record for an alert and fails.
+fn cut_inside_record(rest: &[u8]) -> usize {
+    let half = 8192 / 2;
+    (21..=half)
+        .rev()
+        .find(|&cut| rest.get(cut) != Some(&TLS_ALERT))
+        .unwrap_or(half)
+}
+
 fn reshape(data: &[u8]) -> Vec<Range<usize>> {
     let mut pieces = Vec::new();
     if data.len() < BUFFER_LIMIT {
@@ -271,7 +281,7 @@ fn reshape(data: &[u8]) -> Vec<Range<usize>> {
         let rest = data.get(offset..).unwrap_or_default();
         let cut = rfind(rest, &APPLICATION_DATA)
             .filter(|cut| (21..=BUFFER_LIMIT).contains(cut))
-            .unwrap_or(8192 / 2);
+            .unwrap_or_else(|| cut_inside_record(rest));
         pieces.push(offset..offset + cut);
         offset += cut;
     }
@@ -828,6 +838,29 @@ mod tests {
         let pieces = reshape(&data);
         assert_eq!(pieces[0], 0..5000);
         assert_eq!(pieces.last().map(|r| r.end), Some(9000));
+    }
+
+    #[test]
+    fn a_direct_cut_inside_a_record_leaves_no_alert_byte_first() {
+        let record = |alerts: Range<usize>| {
+            let mut data = vec![0x14; 9000];
+            data[..3].copy_from_slice(&APPLICATION_DATA);
+            data[alerts].fill(TLS_ALERT);
+            data
+        };
+        for (alerts, cut) in [(0..0, 4096), (4090..4097, 4089), (5..9000, 4096)] {
+            let data = record(alerts);
+            let mut writer = filtered_writer(false, true, true);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut writer).poll_write(&mut cx, &data),
+                Poll::Ready(Ok(9000))
+            ));
+            let wire = writer.io.get_mut();
+            assert_eq!(wire.tls[16], COMMAND_DIRECT);
+            assert_eq!(wire.tls[21..21 + cut], data[..cut]);
+            assert_eq!(wire.raw, data[cut..]);
+        }
     }
 
     #[test]
