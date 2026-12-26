@@ -16,7 +16,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxStream, DialCx, Initiator, NodeDialer, PacketBuf, PacketSession};
 use concord_config::proxy::CommonOpts;
 use concord_quic::{Hop, ObfsSpec, transport_config};
@@ -446,10 +445,9 @@ impl NodeDialer for StallingHop {
 struct Silent;
 
 impl PacketSession for Silent {
-    fn poll_send_with(
+    fn poll_send(
         &self,
         _: &mut Context<'_>,
-        _: Option<&mut Ticket>,
         _: &mut PacketBuf,
         _: &Address,
     ) -> Poll<io::Result<()>> {
